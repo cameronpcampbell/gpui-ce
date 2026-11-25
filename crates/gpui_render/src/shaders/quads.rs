@@ -173,6 +173,12 @@ pub mod quad {
         pub inside: bool,
     }
 
+    pub fn inset_crosses_ray(position: Vec2f, start: Vec2f, end: Vec2f) -> bool {
+        return (start.y > position.y) != (end.y > position.y)
+            && position.x
+                < start.x + (position.y - start.y) * (end.x - start.x) / (end.y - start.y);
+    }
+
     /// Fold prepared contour segments without allocating a fragment-local array.
     pub fn inset_segment_sample(
         sample: InsetDistance,
@@ -180,13 +186,9 @@ pub mod quad {
         start: Vec2f,
         end: Vec2f,
     ) -> InsetDistance {
-        let crosses_ray = (start.y > position.y) != (end.y > position.y)
-            && position.x
-                < start.x + (position.y - start.y) * (end.x - start.x) / (end.y - start.y);
-
         return InsetDistance {
             distance: min(sample.distance, segment_distance(position, start, end)),
-            inside: sample.inside != crosses_ray,
+            inside: sample.inside != inset_crosses_ray(position, start, end),
         };
     }
 
@@ -692,16 +694,24 @@ pub mod quad {
         }
 
         let dash_length = max(quad.border_dashed_length, 0.0) / dash_period_per_width;
-        let perimeter = dash.perimeter - select(0.0, dash_length, geometry.unrounded);
+
+        return fitted_dash_coverage(dash, dash_length, geometry.unrounded);
+    }
+
+    pub fn fitted_dash_coverage(dash: DashPosition, dash_length: f32, unrounded: bool) -> f32 {
+        let perimeter = dash.perimeter - select(0.0, dash_length, unrounded);
 
         if perimeter >= 1.0 {
             let period = perimeter / floor(perimeter);
-            dash_coverage(dash.position, period, dash_length, dash.velocity)
-        } else if geometry.unrounded && perimeter > dash_length {
-            dash_coverage(dash.position, perimeter, dash_length, dash.velocity)
-        } else {
-            1.0
+
+            return dash_coverage(dash.position, period, dash_length, dash.velocity);
         }
+
+        if unrounded && perimeter > dash_length {
+            return dash_coverage(dash.position, perimeter, dash_length, dash.velocity);
+        }
+
+        return 1.0;
     }
 
     #[derive(Clone, Copy, Wgsl)]

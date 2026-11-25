@@ -290,12 +290,20 @@ impl MergeState {
     }
 }
 
-fn positive(value: ScaledPixels) -> ScaledPixels {
+pub(super) fn positive(value: ScaledPixels) -> ScaledPixels {
     if value.0.is_finite() && value.0 > 0.0 {
         return value;
     }
 
     ScaledPixels(0.0)
+}
+
+pub(super) fn normalize_smoothing(value: f32) -> f32 {
+    if value.is_finite() {
+        return value.clamp(0.0, 1.0);
+    }
+
+    0.0
 }
 
 fn finite_bounds(bounds: &Bounds<ScaledPixels>) -> bool {
@@ -334,11 +342,7 @@ impl ScaledMergeBox {
             .fade_out
             .map(|value| positive(*value));
 
-        self.quad.corner_smoothing = if self.quad.corner_smoothing.is_finite() {
-            self.quad.corner_smoothing.clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
+        self.quad.corner_smoothing = normalize_smoothing(self.quad.corner_smoothing);
 
         let visible_fill = !self.quad.background.is_transparent();
         let visible_border = !self.quad.border_color.is_transparent()
@@ -775,6 +779,11 @@ impl Scene {
         Some(member)
     }
 
+    #[cfg(test)]
+    pub(crate) fn merge_candidate_overlap(&self, record: &MergeRecord) -> Option<CandidateOverlap> {
+        self.merge.members[record.ordinal as usize].overlap
+    }
+
     /// Submit a phase using expanded coverage for spatial ordering.
     pub fn paint_merge_phase(&mut self, member: MergeMemberId, phase: MergePhase) {
         assert_eq!(
@@ -941,9 +950,9 @@ impl Scene {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
-    use crate::{Corners, FilterBoundary, point, rgb, size};
+    use crate::{Corners, FilterBoundary, point, prepare_union_merge_box, rgb, size};
     use std::{cell::RefCell, hint::black_box, time::Instant};
 
     fn bounds(x: f32, y: f32, width: f32, height: f32) -> Bounds<ScaledPixels> {
@@ -1007,7 +1016,7 @@ mod tests {
         maximum.x >= minimum.x && maximum.y >= minimum.y && maximum != minimum
     }
 
-    fn component_ordinals(scene: &Scene) -> Vec<Vec<u64>> {
+    pub(in crate::scene) fn component_ordinals(scene: &Scene) -> Vec<Vec<u64>> {
         scene
             .merge_components
             .iter()
@@ -1020,7 +1029,7 @@ mod tests {
             .collect()
     }
 
-    fn assert_merge_output_eq(actual: &Scene, expected: &Scene) {
+    pub(in crate::scene) fn assert_merge_output_eq(actual: &Scene, expected: &Scene) {
         assert_eq!(component_ordinals(actual), component_ordinals(expected));
 
         let draw_indices = |scene: &Scene| {
@@ -1191,6 +1200,7 @@ mod tests {
     #[derive(Clone, Copy, Debug)]
     enum SweepLayout {
         Column,
+        UnionColumn,
         Row,
         Grid,
         LongThin,
@@ -1213,7 +1223,7 @@ mod tests {
             let offset = idx as f32 * 5.0;
 
             let rect = match layout {
-                SweepLayout::Column => bounds(0.0, offset, 2.0, 2.0),
+                SweepLayout::Column | SweepLayout::UnionColumn => bounds(0.0, offset, 2.0, 2.0),
                 SweepLayout::Row => bounds(offset, 0.0, 2.0, 2.0),
                 SweepLayout::LongThin if idx == 0 => bounds(0.0, 0.0, span, 2.0),
                 SweepLayout::Grid | SweepLayout::LongThin => bounds(
@@ -1236,7 +1246,24 @@ mod tests {
                 _ => {}
             }
 
-            paint_with_overlap(scene, source_at(rect, mask), overlap);
+            let source = source_at(rect, mask);
+
+            if matches!(layout, SweepLayout::UnionColumn) {
+                let quad = source.quad;
+
+                let member = if overlap.is_some() {
+                    scene.register_union_box(quad, rect.into())
+                } else {
+                    let (source, options) = prepare_union_merge_box(quad, rect.into());
+
+                    scene.register_merge_box_with_options(source, options)
+                }
+                .unwrap();
+
+                paint_both_phases(scene, member);
+            } else {
+                paint_with_overlap(scene, source, overlap);
+            }
 
             match layout {
                 SweepLayout::Unrelated => {
@@ -1265,6 +1292,7 @@ mod tests {
         for count in [32, 128, 512, 2048] {
             for layout in [
                 SweepLayout::Column,
+                SweepLayout::UnionColumn,
                 SweepLayout::Row,
                 SweepLayout::Grid,
                 SweepLayout::LongThin,
@@ -1311,11 +1339,12 @@ mod tests {
                         joins,
                     } = sweep.stats;
 
-                    if matches!(layout, SweepLayout::Column) && count >= 128 {
-                        assert_eq!(
-                            pair_visits,
-                            if idx == 0 { count * (count - 1) / 2 } else { 0 }
-                        );
+                    if matches!(layout, SweepLayout::Column | SweepLayout::UnionColumn)
+                        && count >= 128
+                    {
+                        let expected_pairs = if idx == 0 { count * (count - 1) / 2 } else { 0 };
+                        assert_eq!(pair_visits, expected_pairs);
+                        assert_eq!(callbacks, expected_pairs);
 
                         if idx == 1 {
                             assert_eq!(expiry_entries, count - 1);

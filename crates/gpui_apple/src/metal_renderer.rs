@@ -2234,7 +2234,7 @@ mod tests {
         AtlasKey, BackdropFilter, BorderStyle, ContentMask, Edges, ImageId, Path, PlatformAtlas,
         PlatformHeadlessRenderer, RenderImageParams, RenderSvgParams, ScaledFilter,
         TransformationMatrix, checkerboard, hsla, linear_color_stop, linear_gradient,
-        pattern_slash, px, solid_background, white,
+        pattern_slash, px, solid_background, test::interleaved_merge_scene_with, white,
     };
     use std::borrow::Cow;
 
@@ -3017,5 +3017,44 @@ mod tests {
             }),
             "triangle edges are antialiased",
         );
+    }
+
+    #[test]
+    fn merge_draws_keep_component_addresses_across_batches() {
+        let mut renderer = MetalHeadlessRenderer::new();
+
+        for blur in [0.0, 2.0] {
+            let scene = interleaved_merge_scene_with(
+                Quad {
+                    bounds: Bounds::new(
+                        gpui::point(ScaledPixels(10.0), ScaledPixels(20.0)),
+                        gpui::size(ScaledPixels(30.0), ScaledPixels(36.0)),
+                    ),
+                    content_mask: ContentMask {
+                        bounds: Bounds::new(
+                            gpui::point(ScaledPixels(0.0), ScaledPixels(0.0)),
+                            gpui::size(ScaledPixels(300.0), ScaledPixels(80.0)),
+                        ),
+                        ..Default::default()
+                    },
+                    background: gpui::rgba(0xff000080).into(),
+                    border_widths: Edges::all(ScaledPixels(2.0)),
+                    corner_radii: Corners::all(ScaledPixels(6.0)),
+                    corner_smoothing: 0.6,
+                    ..Default::default()
+                },
+                100.0,
+                30.0,
+                gpui::black().into(),
+                Some(ScaledPixels(blur)),
+                |scene, quad| scene.register_union_box(quad, quad.bounds.into()).unwrap(),
+            );
+            let image = renderer
+                .render_scene_to_image(&scene, gpui::size(DevicePixels(300), DevicePixels(80)))
+                .unwrap();
+            assert_pixel_close(&image, 38, 38, [64, 0, 0, 255], 2, "first bridge");
+            assert_pixel_close(&image, 138, 38, [64, 0, 0, 255], 2, "second bridge");
+            assert_pixel_close(&image, 238, 38, [64, 0, 0, 255], 2, "third bridge");
+        }
     }
 }

@@ -4,13 +4,17 @@
 mod source {
     use super::super::common::*;
     use super::super::merge_common::*;
+    use super::super::merge_union::*;
     use wgsl_rs::std::*;
 
-    /// Coverage remains zero until a behavior supplies prepared geometry.
     pub fn evaluate_merge(input: MergeVarying, border: bool) -> Vec4f {
         let source = merge_source(input.source_idx);
 
-        return blend_color(merge_paint(source, input.position.xy(), border), 0.0);
+        if source.behavior == MERGE_BEHAVIOR_UNION {
+            return evaluate_union(input, source, border);
+        }
+
+        return transparent();
     }
 
     #[fragment]
@@ -25,4 +29,5 @@ mod source {
 }
 
 pub use super::merge_common::*;
+pub use super::merge_union::*;
 pub use source::{WGSL_SOURCE, evaluate_merge, fragment_merge_border, fragment_merge_fill};

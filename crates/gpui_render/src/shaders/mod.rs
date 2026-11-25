@@ -14,6 +14,7 @@ mod filters;
 mod linkage;
 pub mod merge;
 mod merge_common;
+mod merge_union;
 mod paths;
 mod quads;
 mod shadows;

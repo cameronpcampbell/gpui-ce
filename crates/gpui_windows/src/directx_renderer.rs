@@ -2876,7 +2876,7 @@ mod tests {
         DevicePixels, Edges, FilterBoundary, ImageId, MonochromeSprite, PlatformAtlas, Point,
         PolychromeSprite, PrimitiveBatch, Quad, RenderCommand, RenderImageParams, RenderSvgParams,
         ScaledFilter, ScaledPixels, Scene, ShaderBool, Size, WindowBackgroundAppearance, hsla, rgb,
-        rgb_to_hsla, solid_background, white,
+        rgb_to_hsla, solid_background, test::interleaved_merge_scene_with, white,
     };
     use smallvec::{SmallVec, smallvec};
     use std::borrow::Cow;
@@ -3216,6 +3216,50 @@ mod tests {
 
         renderer.render(&ordinary, WindowBackgroundAppearance::Opaque)?;
         assert_eq!(allocations(&renderer), None);
+
+        Ok(())
+    }
+
+    #[test]
+    fn merge_component_offsets_survive_opacity_and_filter_targets() -> Result<()> {
+        let window = HiddenWindow::new()?;
+        let devices = DirectXDevices::new()?;
+        let mut renderer = DirectXRenderer::new(window.0, &devices, true)?;
+        renderer.resize(Size {
+            width: DevicePixels(200),
+            height: DevicePixels(100),
+        })?;
+
+        for member_spacing in [26.0, 18.0] {
+            for blur in [0.0, 2.0] {
+                let scene = interleaved_merge_scene_with(
+                    Quad {
+                        bounds: scaled(10.0, 20.0, 18.0, 40.0),
+                        content_mask: full_mask(),
+                        background: gpui::rgba(0xff000080).into(),
+                        border_widths: Edges::all(ScaledPixels(2.0)),
+                        corner_radii: Corners::all(ScaledPixels(4.0)),
+                        corner_smoothing: 0.6,
+                        ..Default::default()
+                    },
+                    62.0,
+                    member_spacing,
+                    gpui::black().into(),
+                    Some(ScaledPixels(blur)),
+                    |scene, quad| scene.register_union_box(quad, quad.bounds.into()).unwrap(),
+                );
+                let image = renderer.render_to_image(&scene, WindowBackgroundAppearance::Opaque)?;
+
+                for x in [26, 88, 150] {
+                    let pixel = image.get_pixel(x, 40).0;
+                    assert!(
+                        pixel[0].abs_diff(64) <= 3,
+                        "spacing {member_spacing}, blur {blur}, x {x}: {pixel:?}"
+                    );
+                    assert!(pixel[1] <= 1 && pixel[2] <= 1);
+                }
+            }
+        }
 
         Ok(())
     }

@@ -26,8 +26,10 @@ enum Layout {
     Chain,
     Dense,
     Cached,
+    Drag,
     Example,
     Tiles,
+    SparseColumn,
     Ledge,
 }
 
@@ -40,10 +42,32 @@ impl Layout {
                 (24., 350., 350., 130., 32., 4.),
                 (234., 380., 180., 80., 32., 8.),
             ][idx],
+            Self::Drag => {
+                let columns = if idx < 25 { 5 } else { 10 };
+                let (x, y) = if idx < 25 {
+                    ((idx % columns) as f32 * 150., (idx / columns) as f32 * 140.)
+                } else {
+                    let tile_idx = idx - 25;
+                    (
+                        (tile_idx % columns) as f32 * 150.,
+                        (5 + tile_idx / columns) as f32 * 140.,
+                    )
+                };
+
+                (
+                    x,
+                    y,
+                    110. + (idx * 37 % 65) as f32,
+                    85. + (idx * 23 % 65) as f32,
+                    32.,
+                    2.,
+                )
+            }
             Self::Ledge => [
                 (20., 20., 150., 100., 32., 2.),
                 (20., 120., 180., 60., 32., 2.),
             ][idx],
+            Self::SparseColumn => (0., idx as f32 * 5., 20., 2., 0., 0.),
             _ => {
                 let (x, y) = match self {
                     Self::Tiles => ((idx % 16) as f32 * 20., (idx / 16) as f32 * 18.),
@@ -74,7 +98,11 @@ impl Layout {
             content_mask: ContentMask {
                 bounds: Bounds::new(
                     point(ScaledPixels(0.), ScaledPixels(0.)),
-                    size(ScaledPixels(1280. * scale), ScaledPixels(720. * scale)),
+                    if matches!(self, Self::Drag) {
+                        size(ScaledPixels(1600. * scale), ScaledPixels(1880. * scale))
+                    } else {
+                        size(ScaledPixels(1280. * scale), ScaledPixels(720. * scale))
+                    },
                 ),
                 ..Default::default()
             },
@@ -82,7 +110,7 @@ impl Layout {
             border_color: rgba(0xffffffb0).into(),
             border_widths: Edges::all(ScaledPixels(border * scale)),
             corner_radii: Corners::all(ScaledPixels(radius * scale)),
-            corner_smoothing: if matches!(self, Self::Dense | Self::Example) {
+            corner_smoothing: if matches!(self, Self::Dense | Self::Example | Self::Drag) {
                 0.6
             } else {
                 0.
@@ -146,21 +174,29 @@ fn measure(
 
     let mut totals = [0.; 5];
     let mut cold_prepare = Duration::ZERO;
+    let mut frame_times = Vec::with_capacity(samples);
+    let mut gpu_times = Vec::with_capacity(samples);
 
     // The first frame warms pipelines, geometry preparation, and retained buffers.
     for sample_idx in 0..=samples {
         scene.clear();
         let start = Instant::now();
+        let frame_start = start;
 
         if !static_quads.is_empty() {
             scene.replay(0..cached.len(), &cached);
         }
 
-        for quad in dynamic_quads {
+        for (idx, quad) in dynamic_quads.iter().enumerate() {
             let mut quad = *quad;
 
             if !static_quads.is_empty() {
                 quad.bounds.origin.x += ScaledPixels(sample_idx as f32 * 0.25 * scale);
+            }
+
+            if matches!(layout, Layout::Drag) && idx == 0 {
+                let offset = (sample_idx * 23 % 1200) as f32;
+                quad.bounds.origin.x += ScaledPixels(offset.min(1200. - offset) * scale);
             }
 
             paint(&mut scene, quad, scale, merge);
@@ -177,6 +213,7 @@ fn measure(
         let start = Instant::now();
         renderer.render_scene_and_wait(&scene, target)?;
         let wait = start.elapsed();
+        let frame = frame_start.elapsed().saturating_sub(prepare);
 
         let gpu = if quads.is_empty() {
             Duration::ZERO
@@ -189,6 +226,9 @@ fn measure(
 
             continue;
         }
+
+        frame_times.push(frame);
+        gpu_times.push(gpu);
 
         for (total, elapsed) in totals.iter_mut().zip([record, compile, prepare, wait, gpu]) {
             *total += elapsed.as_secs_f64() * 1e6 / samples as f64;
@@ -224,9 +264,15 @@ fn measure(
     };
 
     let label = merge.map_or("None", |merge| merge.label);
+    frame_times.sort_unstable();
+    gpu_times.sort_unstable();
+
+    let p50 = (samples - 1) / 2;
+    let p95 = samples - samples / 20 - 1;
+    let micros = |duration: Duration| duration.as_secs_f64() * 1e6;
 
     println!(
-        "{layout:?},{count},{scale},{label},{},{},{},{raster_pixels:.0},{visits:.0},{:.2},{:.2},{:.2},{:.2},{:.2},{gpu_time}",
+        "{layout:?},{count},{scale},{label},{},{},{},{raster_pixels:.0},{visits:.0},{:.2},{:.2},{:.2},{:.2},{:.2},{gpu_time},{:.2},{:.2},{:.2}",
         scene.merge_components.len(),
         scene.render_plan().requirements().instance_batch_count,
         table.byte_len(),
@@ -234,7 +280,10 @@ fn measure(
         totals[1],
         cold_prepare.as_secs_f64() * 1e6,
         totals[2],
-        totals[3]
+        totals[3],
+        micros(frame_times[p50]),
+        micros(frame_times[p95]),
+        micros(gpu_times[p95]),
     );
 
     black_box(&table);
@@ -276,7 +325,7 @@ pub fn run(merge: MergeBenchmark) -> anyhow::Result<()> {
     let mut renderer = WgpuHeadlessRenderer::with_context(&context)?;
 
     println!(
-        "layout,count,scale,mode,components,draws,source_bytes,raster_pixels,component_visits,record_us,compile_us,cold_prepare_us,prepare_us,frame_wait_us,gpu_us"
+        "layout,count,scale,mode,components,draws,source_bytes,raster_pixels,component_visits,record_us,compile_us,cold_prepare_us,prepare_us,frame_wait_us,gpu_us,frame_p50_us,frame_p95_us,gpu_p95_us"
     );
 
     let workloads = [
@@ -289,22 +338,31 @@ pub fn run(merge: MergeBenchmark) -> anyhow::Result<()> {
         (Layout::Chain, 128),
         (Layout::Dense, 32),
         (Layout::Cached, 32),
+        (Layout::Drag, 25),
+        (Layout::Drag, 100),
         (Layout::Example, 4),
         (Layout::Tiles, 128),
+        (Layout::SparseColumn, 128),
         (Layout::Ledge, 2),
     ];
 
     for scale in [1., 2.] {
-        let target = size(
-            DevicePixels((1280. * scale) as i32),
-            DevicePixels((720. * scale) as i32),
-        );
-
         for (layout, count) in workloads {
             if env::var("GPUI_MERGE_LAYOUT").is_ok_and(|selected| selected != format!("{layout:?}"))
             {
                 continue;
             }
+
+            let (width, height) = match layout {
+                Layout::Drag if count > 25 => (1600., 1880.),
+                Layout::Drag => (1280., 820.),
+                _ => (1280., 720.),
+            };
+
+            let target = size(
+                DevicePixels((width * scale) as i32),
+                DevicePixels((height * scale) as i32),
+            );
 
             let quads: Vec<_> = (0..count).map(|idx| layout.quad(idx, scale)).collect();
             measure(&mut renderer, layout, &quads, scale, target, samples, None)?;

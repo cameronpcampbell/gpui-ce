@@ -3,11 +3,16 @@
 #[wgsl_rs::wgsl]
 mod source {
     use super::super::common::*;
+    use super::super::corner_smoothing::*;
     use super::super::quad::*;
     use wgsl_rs::std::*;
 
     // Source headers share one packed table at group 1, binding 0 on every transport.
     pub const MERGE_RECORD_CELLS: u32 = 18u32;
+    pub const MERGE_BOUNDS_WORD: u32 = 4u32;
+    pub const MERGE_BORDER_WIDTHS_WORD: u32 = 56u32;
+    pub const MERGE_PAYLOAD_START_WORD: u32 = 69u32;
+    pub const MERGE_BORDER_ORDER_WORD: u32 = 70u32;
 
     #[repr(C)]
     #[derive(Clone, Copy, Wgsl)]
@@ -108,11 +113,11 @@ mod source {
 
     pub fn merge_source(source_idx: u32) -> MergeGpuRecord {
         let base = source_idx * MERGE_RECORD_CELLS;
-        let bounds = merge_bounds(base, 4u32);
+        let bounds = merge_bounds(base, MERGE_BOUNDS_WORD);
         let mask_bounds = merge_bounds(base, 8u32);
         let fade = merge_vector(base, 12u32);
         let radii = merge_vector(base, 52u32);
-        let widths = merge_vector(base, 56u32);
+        let widths = merge_vector(base, MERGE_BORDER_WIDTHS_WORD);
         let raster_bounds = merge_bounds(base, 62u32);
 
         let mut border_style = BorderStyle::Solid;
@@ -158,10 +163,25 @@ mod source {
             component_start: merge_word(base, 66u32),
             component_count: merge_word(base, 67u32),
             behavior: merge_word(base, 68u32),
-            payload_start: merge_word(base, 69u32),
-            border_order: merge_word(base, 70u32),
+            payload_start: merge_word(base, MERGE_PAYLOAD_START_WORD),
+            border_order: merge_word(base, MERGE_BORDER_ORDER_WORD),
             padding: 0u32,
         };
+    }
+
+    pub fn merge_corners(source: MergeGpuRecord) -> PreparedCorners {
+        let base = source.payload_start;
+
+        return PreparedCorners {
+            horizontal_reaches: merge_vector(base, 0u32),
+            vertical_reaches: merge_vector(base, 4u32),
+            smoothing_factors: merge_vector(base, 8u32),
+            superellipse_power: merge_float(base, 12u32),
+        };
+    }
+
+    pub fn merge_fill_power(source: MergeGpuRecord) -> f32 {
+        return merge_float(source.payload_start, 13u32);
     }
 
     pub fn merge_paint(source: MergeGpuRecord, position: Vec2f, border: bool) -> Vec4f {

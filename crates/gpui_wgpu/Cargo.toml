@@ -94,3 +94,8 @@ required-features = ["test-support"]
 name = "renderer"
 harness = false
 required-features = ["test-support"]
+
+[[bench]]
+name = "merge_union"
+harness = false
+required-features = ["test-support"]

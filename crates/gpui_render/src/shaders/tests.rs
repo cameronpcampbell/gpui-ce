@@ -240,6 +240,8 @@ fn shader_buffer_layouts_match_host_layouts() {
 
 #[test]
 fn shader_discriminants_match_scene_types() {
+    assert_eq!(gpui::UNION_MERGE_BEHAVIOR.0, merge::MERGE_BEHAVIOR_UNION);
+
     assert_eq!(common::ShaderBool::Disabled as u32, 0);
     assert_eq!(common::ShaderBool::Enabled as u32, 1);
     assert_eq!(

@@ -332,6 +332,14 @@ impl gpui::PlatformHeadlessRenderer for WgpuHeadlessRenderer {
 mod tests {
     use super::*;
 
+    #[cfg(feature = "test-support")]
+    use crate::RendererTier;
+    #[cfg(feature = "test-support")]
+    use gpui::{
+        Corners, Edges, PlatformHeadlessRenderer, rgb,
+        test::{assert_rgba_images_close, interleaved_merge_scene_with},
+    };
+
     #[test]
     fn interleaved_merge_fallback_matches_ordinary_decorations() {
         assert_interleaved_merge_fallback(&mut WgpuHeadlessRenderer::new().unwrap());
@@ -403,5 +411,75 @@ mod tests {
         });
         filtered.finish();
         assert!(renderer.measure_gpu_time(&filtered, target).is_err());
+    }
+
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn merge_transports_preserve_component_addresses_and_active_targets() {
+        let mut renderers = Vec::new();
+        let target = size(DevicePixels(300), DevicePixels(80));
+
+        for tier in [RendererTier::Modern, RendererTier::WebGl2] {
+            let mut context = WgpuContext::new_headless(None).unwrap();
+            context.force_renderer_tier_for_test(tier);
+
+            renderers.push(WgpuHeadlessRenderer {
+                renderer: WgpuRenderer::new_headless(&context, target).unwrap(),
+                target: None,
+            });
+        }
+
+        for blur in [None, Some(ScaledPixels(0.0)), Some(ScaledPixels(2.0))] {
+            let background = if blur.is_some() {
+                rgb(0x000000)
+            } else {
+                rgb(0x101010)
+            };
+
+            let scene = interleaved_merge_scene_with(
+                Quad {
+                    bounds: Bounds::new(
+                        point(ScaledPixels(10.0), ScaledPixels(20.0)),
+                        size(ScaledPixels(30.0), ScaledPixels(36.0)),
+                    ),
+                    content_mask: ContentMask {
+                        bounds: Bounds::new(
+                            point(ScaledPixels(0.0), ScaledPixels(0.0)),
+                            size(ScaledPixels(300.0), ScaledPixels(80.0)),
+                        ),
+                        ..Default::default()
+                    },
+                    background: gpui::rgba(0xff000080).into(),
+                    border_color: gpui::rgba(0x0080ff80).into(),
+                    border_widths: Edges::all(ScaledPixels(2.0)),
+                    corner_radii: Corners::all(ScaledPixels(8.0)),
+                    corner_smoothing: 0.6,
+                    ..Default::default()
+                },
+                100.0,
+                30.0,
+                background.into(),
+                blur,
+                |scene, quad| scene.register_union_box(quad, quad.bounds.into()).unwrap(),
+            );
+
+            let images: Vec<_> = renderers
+                .iter_mut()
+                .map(|renderer| renderer.render_scene_to_image(&scene, target).unwrap())
+                .collect();
+
+            assert_rgba_images_close(&images[0], &images[1], 1, format_args!("blur {blur:?}"));
+
+            let expected = if blur.is_some() { 64 } else { 136 };
+
+            for x in [38, 138, 238] {
+                let pixel = images[1].get_pixel(x, 38).0;
+
+                assert!(
+                    pixel[0].abs_diff(expected) <= 3,
+                    "blur {blur:?}, x {x}: {pixel:?}"
+                );
+            }
+        }
     }
 }

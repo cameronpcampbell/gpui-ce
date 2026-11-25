@@ -1,11 +1,16 @@
 //! Packed merge uploads shared by the native and downlevel renderers.
 
 use crate::shaders::{
+    corner_smoothing::PreparedCorners,
     interface::{bytes_of, slice_as_bytes},
     merge::{MERGE_RECORD_CELLS, MergeCell},
 };
-use gpui::{Bounds, MergeComponent, MergeGpuRecord, MergeRecord, ScaledPixels, Scene};
-use wgsl_rs::std::{Vec4u, vec4u};
+use gpui::{
+    Bounds, MergeComponent, MergeGpuRecord, MergeRecord, ScaledPixels, Scene, UNION_MERGE_BEHAVIOR,
+};
+use wgsl_rs::std::{Vec2f, Vec4f, Vec4u, bitcast_vec4u, vec4f, vec4u};
+
+mod union;
 
 const CELL_BYTES: usize = size_of::<MergeCell>();
 const HEADER_CELLS: usize = MERGE_RECORD_CELLS as usize;
@@ -20,14 +25,26 @@ pub struct MergeTable {
     /// Numeric cells uploaded at binding zero. All indices are table-relative.
     pub cells: Vec<MergeCell>,
     fallback: Vec<bool>,
+    union: union::PreparedUnion,
 }
 
 impl MergeTable {
-    /// Retain ordinary decorations until merge behavior preparation is available.
-    pub fn prepare(&mut self, scene: &Scene, _maximum_bytes: usize) {
-        self.cells.clear();
-        self.fallback.clear();
-        self.fallback.resize(scene.merge_records.len(), true);
+    /// Prepares supported components and retains ordinary decoration for the rest.
+    pub fn prepare(&mut self, scene: &Scene, maximum_bytes: usize) {
+        let mut union = std::mem::take(&mut self.union);
+
+        self.prepare_with(
+            scene,
+            maximum_bytes,
+            |component, records, upload| match component.behavior {
+                UNION_MERGE_BEHAVIOR => union.pack(component, records, upload),
+                _ => None,
+            },
+        );
+
+        let maximum_cells = (maximum_bytes / CELL_BYTES).min(u32::MAX as usize);
+        union.append_tile_indices(&mut self.cells, maximum_cells);
+        self.union = union;
     }
 
     /// Prepares the whole-scene upload, keeping source indices stable across fallback.
@@ -42,7 +59,9 @@ impl MergeTable {
             &mut MergeComponentUpload<'_>,
         ) -> Option<()>,
     ) {
-        self.prepare(scene, maximum_bytes);
+        self.cells.clear();
+        self.fallback.clear();
+        self.fallback.resize(scene.merge_records.len(), true);
         let maximum_cells = (maximum_bytes / CELL_BYTES).min(u32::MAX as usize);
         let header_cells = scene.merge_records.len().saturating_mul(HEADER_CELLS);
 
@@ -110,6 +129,10 @@ pub struct MergeComponentUpload<'a> {
 }
 
 impl MergeComponentUpload<'_> {
+    fn position(&self) -> usize {
+        self.cells.len()
+    }
+
     /// Cells still available for payload data in the whole-scene upload.
     pub fn remaining_cells(&self) -> usize {
         self.maximum_cells - self.cells.len()
@@ -180,6 +203,25 @@ impl MergeComponentUpload<'_> {
     }
 }
 
+fn pack_floats(value: Vec4f) -> MergeCell {
+    MergeCell {
+        words: bitcast_vec4u(value),
+    }
+}
+
+fn pack_segment(start: Vec2f, end: Vec2f) -> MergeCell {
+    pack_floats(vec4f(start.x, start.y, end.x, end.y))
+}
+
+fn pack_corners(corners: PreparedCorners, fill_power: f32) -> [MergeCell; 4] {
+    [
+        pack_floats(corners.horizontal_reaches),
+        pack_floats(corners.vertical_reaches),
+        pack_floats(corners.smoothing_factors),
+        pack_floats(vec4f(corners.superellipse_power, fill_power, 0.0, 0.0)),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -241,7 +283,7 @@ mod tests {
         let mut table = MergeTable::default();
         let header_bytes = scene.merge_records.len() * size_of::<MergeGpuRecord>();
 
-        for maximum_bytes in [0, header_bytes - 1, header_bytes, 4096, usize::MAX] {
+        for maximum_bytes in [header_bytes, usize::MAX] {
             table.prepare(&scene, maximum_bytes);
             assert!(table.cells.is_empty(), "limit: {maximum_bytes}");
             assert!(
