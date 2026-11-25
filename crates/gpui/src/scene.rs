@@ -19,6 +19,8 @@ use std::{
 
 mod merge;
 pub use merge::*;
+mod merge_liquid;
+pub use merge_liquid::*;
 mod merge_union;
 pub use merge_union::*;
 

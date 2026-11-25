@@ -96,6 +96,11 @@ harness = false
 required-features = ["test-support"]
 
 [[bench]]
+name = "merge_liquid"
+harness = false
+required-features = ["test-support"]
+
+[[bench]]
 name = "merge_union"
 harness = false
 required-features = ["test-support"]

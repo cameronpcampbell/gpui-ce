@@ -44,9 +44,10 @@ fn packed_merge_headers_decode_with_the_host_stride() {
 
     for (idx, record) in records.iter().enumerate() {
         let decoded = merge::merge_source(idx as u32);
-        assert_eq!(decoded.quad.bounds.origin.x, record.quad.bounds.origin.x.0);
-        assert_eq!(decoded.quad.border_widths.top, 0.35);
-        assert_eq!(decoded.quad.corner_smoothing, 0.6);
+        let quad = merge::merge_quad(idx as u32);
+        assert_eq!(quad.bounds.origin.x, record.quad.bounds.origin.x.0);
+        assert_eq!(quad.border_widths.top, 0.35);
+        assert_eq!(quad.corner_smoothing, 0.6);
         assert_eq!(
             decoded.raster_bounds.origin.x,
             record.raster_bounds.origin.x.0
@@ -240,6 +241,7 @@ fn shader_buffer_layouts_match_host_layouts() {
 
 #[test]
 fn shader_discriminants_match_scene_types() {
+    assert_eq!(gpui::LIQUID_MERGE_BEHAVIOR.0, merge::MERGE_BEHAVIOR_LIQUID);
     assert_eq!(gpui::UNION_MERGE_BEHAVIOR.0, merge::MERGE_BEHAVIOR_UNION);
 
     assert_eq!(common::ShaderBool::Disabled as u32, 0);

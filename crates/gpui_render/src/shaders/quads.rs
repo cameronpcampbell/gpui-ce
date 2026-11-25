@@ -150,7 +150,7 @@ pub mod quad {
             && quad.border_widths.top + quad.border_widths.bottom < quad.bounds.size.y
     }
 
-    pub fn segment_distance(point: Vec2f, start: Vec2f, end: Vec2f) -> f32 {
+    pub fn segment_delta(point: Vec2f, start: Vec2f, end: Vec2f) -> Vec2f {
         let delta = end - start;
         let ratio = clamp(
             dot(point - start, delta) / max(dot(delta, delta), 0.000001),
@@ -158,7 +158,11 @@ pub mod quad {
             1.0,
         );
 
-        return length(point - start - delta * ratio);
+        return point - start - delta * ratio;
+    }
+
+    pub fn segment_distance(point: Vec2f, start: Vec2f, end: Vec2f) -> f32 {
+        return length(segment_delta(point, start, end));
     }
 
     #[derive(Clone, Copy, Wgsl)]

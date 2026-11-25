@@ -43,6 +43,15 @@ pub trait Styled: Sized {
     gpui_macros::border_style_methods!();
     gpui_macros::box_shadow_style_methods!();
 
+    /// Enables liquid fill and border decoration for this box.
+    /// Neighboring siblings and parent/child boxes can form connected liquid shapes.
+    /// Connections are transitive, and ordinary boxes still establish parent boundaries.
+    fn merge_liquid(mut self) -> Self {
+        self.style().merge = Some(MergeMode::Liquid);
+
+        self
+    }
+
     /// Joins touching and overlapping boxes without blending their materials.
     /// Positive gaps and contact at a single point remain separate.
     fn merge_union(mut self) -> Self {

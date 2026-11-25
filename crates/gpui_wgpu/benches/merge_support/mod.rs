@@ -14,9 +14,11 @@ const MAXIMUM_TABLE_BYTES: usize = 128 * 1024 * 1024;
 
 pub struct MergeBenchmark<'a> {
     pub label: &'a str,
-    pub register: fn(&mut Scene, Quad, f32) -> MergeMemberId,
+    pub register: &'a dyn Fn(&mut Scene, Quad, f32) -> MergeMemberId,
     pub prepare: fn(&mut MergeTable, &Scene, usize),
     pub expect_fallback: bool,
+    pub estimate_visits: Option<fn(&MergeTable, &Scene) -> f64>,
+    pub expect_distant_separate: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -242,7 +244,7 @@ fn measure(
         assert_eq!(scene.merge_draws.len(), count * 2);
         assert!((0..count).all(|idx| table.falls_back(idx) == merge.expect_fallback));
 
-        if matches!(layout, Layout::Distant) {
+        if merge.expect_distant_separate && matches!(layout, Layout::Distant) {
             assert_eq!(scene.merge_components.len(), count);
         }
     } else {
@@ -255,6 +257,10 @@ fn measure(
         let area = f64::from(draw.bounds.size.width.0) * f64::from(draw.bounds.size.height.0);
         raster_pixels += area;
         visits += area * scene.merge_components[draw.component_index].records.len() as f64;
+    }
+
+    if let Some(estimate_visits) = merge.and_then(|merge| merge.estimate_visits) {
+        visits = estimate_visits(&table, &scene);
     }
 
     let gpu_time = if quads.is_empty() {

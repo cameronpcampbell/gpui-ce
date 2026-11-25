@@ -336,7 +336,7 @@ mod tests {
     use crate::RendererTier;
     #[cfg(feature = "test-support")]
     use gpui::{
-        Corners, Edges, PlatformHeadlessRenderer, rgb,
+        Corners, Edges, MergeMemberId, PlatformHeadlessRenderer, rgb,
         test::{assert_rgba_images_close, interleaved_merge_scene_with},
     };
 
@@ -415,6 +415,112 @@ mod tests {
 
     #[cfg(feature = "test-support")]
     #[test]
+    fn indexed_liquid_matches_full_scan_during_drag_on_both_transports() {
+        let mut context = WgpuContext::new_headless(None).unwrap();
+
+        for tier in [RendererTier::Modern, RendererTier::WebGl2] {
+            context.force_renderer_tier_for_test(tier);
+            let mut renderer = WgpuHeadlessRenderer::with_context(&context).unwrap();
+
+            for scale in [1, 2] {
+                let target = size(DevicePixels(620 * scale), DevicePixels(72 * scale));
+                let px = |value: f32| ScaledPixels(value * scale as f32);
+
+                let mask = ContentMask {
+                    bounds: Bounds::new(point(px(0.0), px(16.0)), size(px(620.0), px(50.0))),
+                    fade_out: Edges {
+                        top: px(18.0),
+                        bottom: px(8.0),
+                        ..Default::default()
+                    },
+                };
+
+                let mut component_counts = Vec::new();
+
+                for bridge_x in [255.75, 256.25, 287.75, 288.25, 319.75, 320.25] {
+                    let mut scene = Scene::default();
+
+                    for source_idx in 0..19 {
+                        let x = match source_idx {
+                            0..=8 => 10.0 + 29.0 * source_idx as f32,
+                            9 => bridge_x,
+                            _ => 345.0 + 29.0 * (source_idx - 10) as f32,
+                        };
+
+                        let quad = Quad {
+                            bounds: Bounds::new(point(px(x), px(23.0)), size(px(28.0), px(29.0))),
+                            content_mask: mask,
+                            background: if source_idx % 2 == 0 {
+                                gpui::rgba(0xff240080).into()
+                            } else {
+                                gpui::rgba(0x2455ffb0).into()
+                            },
+                            border_color: gpui::rgba(0x88ff99a0).into(),
+                            border_widths: Edges {
+                                right: px(1.0 + (source_idx % 3) as f32),
+                                ..Edges::all(px(2.0))
+                            },
+                            corner_radii: Corners::all(px(5.0)),
+                            corner_smoothing: 0.6,
+                            ..Default::default()
+                        };
+
+                        let member = scene.register_liquid_box(quad, px(8.0), px(24.0)).unwrap();
+                        scene.paint_merge_phase(member, gpui::MergePhase::Fill);
+
+                        if source_idx == 9 {
+                            scene.insert_primitive(Quad {
+                                bounds: Bounds::new(
+                                    point(px(x + 7.0), px(29.0)),
+                                    size(px(14.0), px(16.0)),
+                                ),
+                                content_mask: mask,
+                                background: gpui::rgba(0xffff00d0).into(),
+                                ..Default::default()
+                            });
+                        }
+
+                        scene.paint_merge_phase(member, gpui::MergePhase::Border);
+                    }
+
+                    scene.finish();
+                    component_counts.push(scene.merge_components.len());
+                    let indexed = renderer.render_scene_to_image(&scene, target).unwrap();
+                    let indexed_bytes = renderer.renderer.resources().merge.byte_len();
+
+                    renderer
+                        .renderer
+                        .resources_mut()
+                        .merge
+                        .disable_liquid_tiles_for_test(true);
+
+                    let full = renderer.render_scene_to_image(&scene, target).unwrap();
+                    let table = &renderer.renderer.resources().merge;
+                    assert!(indexed_bytes > table.byte_len());
+                    assert!((0..scene.merge_records.len()).all(|idx| !table.falls_back(idx)));
+
+                    assert_rgba_images_close(
+                        &indexed,
+                        &full,
+                        0,
+                        format_args!("{tier:?} at {scale}x, bridge {bridge_x}"),
+                    );
+
+                    renderer
+                        .renderer
+                        .resources_mut()
+                        .merge
+                        .disable_liquid_tiles_for_test(false);
+                }
+
+                assert!(component_counts.contains(&1));
+                assert!(component_counts.contains(&2));
+            }
+        }
+    }
+
+    #[cfg(feature = "test-support")]
+    #[test]
     fn merge_transports_preserve_component_addresses_and_active_targets() {
         let mut renderers = Vec::new();
         let target = size(DevicePixels(300), DevicePixels(80));
@@ -429,56 +535,75 @@ mod tests {
             });
         }
 
-        for blur in [None, Some(ScaledPixels(0.0)), Some(ScaledPixels(2.0))] {
-            let background = if blur.is_some() {
-                rgb(0x000000)
-            } else {
-                rgb(0x101010)
-            };
+        type Register = fn(&mut Scene, Quad) -> MergeMemberId;
 
-            let scene = interleaved_merge_scene_with(
-                Quad {
-                    bounds: Bounds::new(
-                        point(ScaledPixels(10.0), ScaledPixels(20.0)),
-                        size(ScaledPixels(30.0), ScaledPixels(36.0)),
-                    ),
-                    content_mask: ContentMask {
+        let cases: [(Register, f32); 2] = [
+            (
+                |scene, quad| {
+                    scene
+                        .register_liquid_box(quad, ScaledPixels(8.), ScaledPixels(24.))
+                        .unwrap()
+                },
+                38.0,
+            ),
+            (
+                |scene, quad| scene.register_union_box(quad, quad.bounds.into()).unwrap(),
+                30.0,
+            ),
+        ];
+
+        for (register, member_spacing) in cases {
+            for blur in [None, Some(ScaledPixels(0.0)), Some(ScaledPixels(2.0))] {
+                let background = if blur.is_some() {
+                    rgb(0x000000)
+                } else {
+                    rgb(0x101010)
+                };
+
+                let scene = interleaved_merge_scene_with(
+                    Quad {
                         bounds: Bounds::new(
-                            point(ScaledPixels(0.0), ScaledPixels(0.0)),
-                            size(ScaledPixels(300.0), ScaledPixels(80.0)),
+                            point(ScaledPixels(10.0), ScaledPixels(20.0)),
+                            size(ScaledPixels(30.0), ScaledPixels(36.0)),
                         ),
+                        content_mask: ContentMask {
+                            bounds: Bounds::new(
+                                point(ScaledPixels(0.0), ScaledPixels(0.0)),
+                                size(ScaledPixels(300.0), ScaledPixels(80.0)),
+                            ),
+                            ..Default::default()
+                        },
+                        background: gpui::rgba(0xff000080).into(),
+                        border_color: gpui::rgba(0x0080ff80).into(),
+                        border_widths: Edges::all(ScaledPixels(2.0)),
+                        corner_radii: Corners::all(ScaledPixels(8.0)),
+                        corner_smoothing: 0.6,
                         ..Default::default()
                     },
-                    background: gpui::rgba(0xff000080).into(),
-                    border_color: gpui::rgba(0x0080ff80).into(),
-                    border_widths: Edges::all(ScaledPixels(2.0)),
-                    corner_radii: Corners::all(ScaledPixels(8.0)),
-                    corner_smoothing: 0.6,
-                    ..Default::default()
-                },
-                100.0,
-                30.0,
-                background.into(),
-                blur,
-                |scene, quad| scene.register_union_box(quad, quad.bounds.into()).unwrap(),
-            );
-
-            let images: Vec<_> = renderers
-                .iter_mut()
-                .map(|renderer| renderer.render_scene_to_image(&scene, target).unwrap())
-                .collect();
-
-            assert_rgba_images_close(&images[0], &images[1], 1, format_args!("blur {blur:?}"));
-
-            let expected = if blur.is_some() { 64 } else { 136 };
-
-            for x in [38, 138, 238] {
-                let pixel = images[1].get_pixel(x, 38).0;
-
-                assert!(
-                    pixel[0].abs_diff(expected) <= 3,
-                    "blur {blur:?}, x {x}: {pixel:?}"
+                    100.0,
+                    member_spacing,
+                    background.into(),
+                    blur,
+                    register,
                 );
+
+                let images: Vec<_> = renderers
+                    .iter_mut()
+                    .map(|renderer| renderer.render_scene_to_image(&scene, target).unwrap())
+                    .collect();
+
+                assert_rgba_images_close(&images[0], &images[1], 1, format_args!("blur {blur:?}"));
+
+                let expected = if blur.is_some() { 64 } else { 136 };
+
+                for x in [38, 138, 238] {
+                    let pixel = images[1].get_pixel(x, 38).0;
+
+                    assert!(
+                        pixel[0].abs_diff(expected) <= 3,
+                        "blur {blur:?}, x {x}: {pixel:?}"
+                    );
+                }
             }
         }
     }

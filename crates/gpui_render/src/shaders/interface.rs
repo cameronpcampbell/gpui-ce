@@ -166,7 +166,7 @@ buffer_data! {
 }
 
 pub const SCENE_STORAGE_ABI: &[StorageAbi] = &[
-    storage_abi::<gpui::MergeGpuRecord>(),
+    storage_abi::<super::merge::MergeCell>(),
     storage_abi::<gpui::Quad>(),
     storage_abi::<gpui::Shadow>(),
     storage_abi::<gpui::Underline>(),

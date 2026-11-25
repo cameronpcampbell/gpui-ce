@@ -38,14 +38,6 @@ mod source {
         );
     }
 
-    pub fn union_item(range: Vec2u, idx: u32) -> u32 {
-        if range.x == 0u32 {
-            return idx;
-        }
-
-        return merge_word(range.x, idx);
-    }
-
     pub fn union_rectangle_contains(origin: Vec2f, payload_start: u32, position: Vec2f) -> bool {
         let relative = position - origin;
         let maximum = merge_vector(payload_start, 0u32).xy();
@@ -60,7 +52,7 @@ mod source {
         let mut idx = 0u32;
 
         while idx < range.y {
-            let base = start + union_item(range, idx) * 3u32;
+            let base = start + merge_range_item(range, idx) * 3u32;
             let vertex = merge_vector(base, 0u32);
             let axes = merge_vector(base + 1u32, 0u32);
             let data = merge_vector(base + 2u32, 0u32);
@@ -97,12 +89,13 @@ mod source {
         return field_safe_inner_border_signed_distance(sample);
     }
 
-    pub fn union_dash(source: MergeGpuRecord, position: f32, side: u32, velocity: f32) -> f32 {
-        if source.quad.border_style != BorderStyle::Dashed {
+    pub fn union_dash(source: MergeSource, position: f32, side: u32, velocity: f32) -> f32 {
+        if merge_word(source.source_idx * MERGE_RECORD_CELLS, 1u32) != 1u32 {
             return 1.0;
         }
 
-        let period = dash_period_per_border_width(source.quad);
+        let quad = merge_quad(source.source_idx);
+        let period = dash_period_per_border_width(quad);
 
         if velocity <= 0.0 || period <= 0.0 {
             return 1.0;
@@ -114,14 +107,14 @@ mod source {
             velocity,
         };
 
-        let dash_length = max(source.quad.border_dashed_length, 0.0) / period;
-        let unrounded = Corners::is_zero(source.quad.corner_radii);
+        let dash_length = max(quad.border_dashed_length, 0.0) / period;
+        let unrounded = Corners::is_zero(quad.corner_radii);
 
         return fitted_dash_coverage(dash, dash_length, unrounded);
     }
 
     pub fn union_color(
-        source: MergeGpuRecord,
+        source: MergeSource,
         position: Vec2f,
         mask: ContentMask,
         alpha: f32,
@@ -132,20 +125,22 @@ mod source {
         }
 
         return blend_color(
-            merge_paint(source, position, border),
+            merge_paint(source.source_idx, position, border),
             alpha * ContentMask::alpha(mask, position),
         );
     }
 
-    pub fn evaluate_union(input: MergeVarying, emitter: MergeGpuRecord, border: bool) -> Vec4f {
+    pub fn evaluate_union(input: MergeVarying, emitter: MergeSource, border: bool) -> Vec4f {
         let position = input.position.xy();
-        let mask = emitter.quad.content_mask;
+        let base = input.source_idx * MERGE_RECORD_CELLS;
+        let mask = merge_content_mask(base);
 
         if emitter.component_count == 1u32 {
+            let quad = merge_quad(input.source_idx);
             let prepared = merge_corners(emitter);
 
             let coverage = ordinary_quad_coverage_with_fill_power(
-                emitter.quad,
+                quad,
                 position,
                 prepared,
                 merge_fill_power(emitter),
@@ -153,8 +148,8 @@ mod source {
 
             let mut alpha = coverage.x;
 
-            if !border && emitter.quad.corner_smoothing <= 0.0 {
-                let mut fill_quad = emitter.quad;
+            if !border && quad.corner_smoothing <= 0.0 {
+                let mut fill_quad = quad;
                 fill_quad.border_widths = Edges {
                     top: 0.0,
                     right: 0.0,
@@ -171,8 +166,7 @@ mod source {
             if border {
                 alpha = coverage.y;
 
-                if emitter.quad.border_style == BorderStyle::Dashed {
-                    let quad = emitter.quad;
+                if quad.border_style == BorderStyle::Dashed {
                     let geometry = quad_geometry(quad, position);
 
                     if quad.corner_smoothing > 0.0 {
@@ -226,7 +220,7 @@ mod source {
             let mut crossing_idx = 0u32;
 
             while crossing_idx < crossings.y {
-                let base = segment_start + union_item(crossings, crossing_idx) * 4u32;
+                let base = segment_start + merge_range_item(crossings, crossing_idx) * 4u32;
                 let outer = merge_vector(base, 0u32);
 
                 contour.inside =
@@ -237,7 +231,7 @@ mod source {
         }
 
         while idx < edges.y {
-            let base = segment_start + union_item(edges, idx) * 4u32;
+            let base = segment_start + merge_range_item(edges, idx) * 4u32;
             let outer = merge_vector(base, 0u32);
             let source_idx = merge_word(base + 2u32, 0u32);
             let side = merge_word(base + 2u32, 1u32);
@@ -325,15 +319,15 @@ mod source {
             order = max(material.border_order, band_owner_order);
         }
 
-        let raw_support =
-            union_rectangle_contains(emitter.quad.bounds.origin, emitter.payload_start, position);
+        let origin = merge_vector(base, MERGE_BOUNDS_WORD).xy();
+        let raw_support = union_rectangle_contains(origin, emitter.payload_start, position);
         let mut raw_union = raw_support;
         let mut member_idx = 0u32;
 
         let members = union_tile_range(grid_start, tile, 4u32, emitter.component_count);
 
         while member_idx < members.y && (border || !raw_union) {
-            let candidate_idx = emitter.component_start + union_item(members, member_idx);
+            let candidate_idx = emitter.component_start + merge_range_item(members, member_idx);
             let candidate_base = candidate_idx * MERGE_RECORD_CELLS;
             let origin = merge_vector(candidate_base, MERGE_BOUNDS_WORD).xy();
             let payload_start = merge_word(candidate_base, MERGE_PAYLOAD_START_WORD);

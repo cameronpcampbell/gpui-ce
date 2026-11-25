@@ -3,18 +3,36 @@
 use crate::shaders::{
     corner_smoothing::PreparedCorners,
     interface::{bytes_of, slice_as_bytes},
-    merge::{MERGE_RECORD_CELLS, MergeCell},
+    merge::{
+        MERGE_BEHAVIOR_WORD, MERGE_BORDER_ORDER_WORD, MERGE_COMPONENT_START_WORD,
+        MERGE_PAYLOAD_START_WORD, MERGE_RASTER_BOUNDS_WORD, MERGE_RECORD_CELLS, MergeCell,
+    },
 };
 use gpui::{
-    Bounds, MergeComponent, MergeGpuRecord, MergeRecord, ScaledPixels, Scene, UNION_MERGE_BEHAVIOR,
+    Bounds, LIQUID_MERGE_BEHAVIOR, MergeComponent, MergeGpuRecord, MergeRecord, ScaledPixels,
+    Scene, UNION_MERGE_BEHAVIOR,
 };
+use std::mem::offset_of;
 use wgsl_rs::std::{Vec2f, Vec4f, Vec4u, bitcast_vec4u, vec4f, vec4u};
 
+mod liquid;
 mod union;
 
 const CELL_BYTES: usize = size_of::<MergeCell>();
 const HEADER_CELLS: usize = MERGE_RECORD_CELLS as usize;
-const _: () = assert!(HEADER_CELLS * CELL_BYTES == size_of::<MergeGpuRecord>());
+const _: () = {
+    assert!(HEADER_CELLS * CELL_BYTES == size_of::<MergeGpuRecord>());
+    assert!(offset_of!(MergeGpuRecord, quad) == 0);
+    assert!(offset_of!(MergeGpuRecord, raster_bounds) == MERGE_RASTER_BOUNDS_WORD as usize * 4);
+    assert!(offset_of!(MergeGpuRecord, component_start) == MERGE_COMPONENT_START_WORD as usize * 4);
+    assert!(
+        offset_of!(MergeGpuRecord, component_count)
+            == (MERGE_COMPONENT_START_WORD + 1) as usize * 4
+    );
+    assert!(offset_of!(MergeGpuRecord, behavior) == MERGE_BEHAVIOR_WORD as usize * 4);
+    assert!(offset_of!(MergeGpuRecord, payload_start) == MERGE_PAYLOAD_START_WORD as usize * 4);
+    assert!(offset_of!(MergeGpuRecord, border_order) == MERGE_BORDER_ORDER_WORD as usize * 4);
+};
 
 #[cfg(any(test, feature = "test-support"))]
 pub mod testing;
@@ -25,18 +43,29 @@ pub struct MergeTable {
     /// Numeric cells uploaded at binding zero. All indices are table-relative.
     pub cells: Vec<MergeCell>,
     fallback: Vec<bool>,
+    liquid: liquid::LiquidState,
     union: union::PreparedUnion,
+    #[cfg(feature = "test-support")]
+    liquid_tiles_disabled_for_test: bool,
 }
 
 impl MergeTable {
+    #[cfg(feature = "test-support")]
+    pub fn disable_liquid_tiles_for_test(&mut self, disabled: bool) {
+        self.liquid_tiles_disabled_for_test = disabled;
+    }
+
     /// Prepares supported components and retains ordinary decoration for the rest.
     pub fn prepare(&mut self, scene: &Scene, maximum_bytes: usize) {
+        let mut liquid = std::mem::take(&mut self.liquid);
         let mut union = std::mem::take(&mut self.union);
+        liquid.begin_frame(scene.merge_records.len());
 
         self.prepare_with(
             scene,
             maximum_bytes,
             |component, records, upload| match component.behavior {
+                LIQUID_MERGE_BEHAVIOR => liquid.prepare(component, records, upload, maximum_bytes),
                 UNION_MERGE_BEHAVIOR => union.pack(component, records, upload),
                 _ => None,
             },
@@ -44,6 +73,16 @@ impl MergeTable {
 
         let maximum_cells = (maximum_bytes / CELL_BYTES).min(u32::MAX as usize);
         union.append_tile_indices(&mut self.cells, maximum_cells);
+        #[cfg(feature = "test-support")]
+        let maximum_cells = if self.liquid_tiles_disabled_for_test {
+            self.cells.len()
+        } else {
+            maximum_cells
+        };
+
+        liquid.append_tile_indices(&mut self.cells, maximum_cells);
+
+        self.liquid = liquid;
         self.union = union;
     }
 
@@ -226,10 +265,12 @@ fn pack_corners(corners: PreparedCorners, fill_power: f32) -> [MergeCell; 4] {
 mod tests {
     use super::*;
     use crate::merge::testing::MERGE_TEST_LOCK;
-    use crate::shaders::merge::{MERGE_CELLS, merge_source, merge_word};
+    use crate::shaders::merge::{
+        MERGE_BEHAVIOR_LIQUID, MERGE_BEHAVIOR_UNION, MERGE_CELLS, merge_source, merge_word,
+    };
     use gpui::{
-        ContentMask, MergeBehaviorId, MergePhase, MergeSourceOptions, Quad, ScaledMergeBox, point,
-        rgb, size,
+        BorderStyle, ContentMask, MergeBehaviorId, MergePhase, MergeSourceOptions, Quad,
+        ScaledMergeBox, point, rgb, size,
     };
     use wgsl_rs::std::RuntimeArray;
 
@@ -275,6 +316,69 @@ mod tests {
         assert_eq!(scene.merge_components.len(), 2);
 
         scene
+    }
+
+    #[test]
+    fn mixed_behaviors_prepare_and_fall_back_as_complete_components() {
+        let _guard = MERGE_TEST_LOCK.lock().unwrap();
+        let mut scene = Scene::default();
+
+        let quad = Quad {
+            bounds: Bounds::new(
+                point(ScaledPixels(0.0), ScaledPixels(0.0)),
+                size(ScaledPixels(20.0), ScaledPixels(20.0)),
+            ),
+            content_mask: ContentMask {
+                bounds: Bounds::new(
+                    point(ScaledPixels(-100.0), ScaledPixels(-100.0)),
+                    size(ScaledPixels(400.0), ScaledPixels(400.0)),
+                ),
+                ..Default::default()
+            },
+            background: rgb(0xff0000).into(),
+            ..Default::default()
+        };
+
+        for (behavior, offset, style) in [
+            (UNION_MERGE_BEHAVIOR, 0.0, BorderStyle::Dashed),
+            (LIQUID_MERGE_BEHAVIOR, 0.0, BorderStyle::Solid),
+            (LIQUID_MERGE_BEHAVIOR, 200.0, BorderStyle::Dashed),
+            (LIQUID_MERGE_BEHAVIOR, 212.0, BorderStyle::Solid),
+            (MergeBehaviorId::default(), 0.0, BorderStyle::Solid),
+        ] {
+            let mut quad = quad;
+            quad.bounds.origin.x = ScaledPixels(offset);
+            quad.border_style = style;
+
+            let member = match behavior {
+                UNION_MERGE_BEHAVIOR => scene.register_union_box(quad, quad.bounds.into()),
+                LIQUID_MERGE_BEHAVIOR => {
+                    scene.register_liquid_box(quad, ScaledPixels(8.0), ScaledPixels(24.0))
+                }
+                _ => scene.register_merge_box(ScaledMergeBox {
+                    quad,
+                    raster_bounds: quad.bounds,
+                }),
+            }
+            .unwrap();
+
+            scene.paint_merge_phase(member, MergePhase::Fill);
+            scene.paint_merge_phase(member, MergePhase::Border);
+        }
+
+        scene.finish();
+        assert_eq!(scene.merge_components.len(), 4);
+        let mut table = MergeTable::default();
+        table.prepare(&scene, 1024 * 1024);
+        assert!(!table.cells.is_empty());
+        assert!(!table.falls_back(0));
+        assert!(!table.falls_back(1));
+        assert!(table.falls_back(2));
+        assert!(table.falls_back(3));
+        assert!(table.falls_back(4));
+        MERGE_CELLS.set(RuntimeArray { data: table.cells });
+        assert_eq!(merge_source(0).behavior, MERGE_BEHAVIOR_UNION);
+        assert_eq!(merge_source(1).behavior, MERGE_BEHAVIOR_LIQUID);
     }
 
     #[test]

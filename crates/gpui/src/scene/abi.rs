@@ -23,18 +23,6 @@ macro_rules! layout {
 
 #[doc(hidden)]
 pub const SCENE_BUFFER_LAYOUTS: &[SceneBufferLayout] = &[
-    layout!(
-        MergeGpuRecord,
-        "MergeGpuRecord",
-        quad,
-        raster_bounds,
-        component_start,
-        component_count,
-        behavior,
-        payload_start,
-        border_order,
-        padding
-    ),
     layout!(Bounds<ScaledPixels>, "Bounds", origin, size),
     layout!(Bounds<DevicePixels>, "AtlasBounds", origin, size),
     layout!(

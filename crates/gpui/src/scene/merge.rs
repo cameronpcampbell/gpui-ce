@@ -952,7 +952,10 @@ impl Scene {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
-    use crate::{Corners, FilterBoundary, point, prepare_union_merge_box, rgb, size};
+    use crate::{
+        Corners, FilterBoundary, LIQUID_MERGE_BEHAVIOR, point, prepare_liquid_merge_box,
+        prepare_union_merge_box, rgb, size,
+    };
     use std::{cell::RefCell, hint::black_box, time::Instant};
 
     fn bounds(x: f32, y: f32, width: f32, height: f32) -> Bounds<ScaledPixels> {
@@ -1080,11 +1083,13 @@ pub(super) mod tests {
                         (1.0, 1.0, 2.0, 2.0),
                         (0.0, 5.0, 2.0, 2.0),
                         (0.0, 7.0, 2.0, 2.0),
+                        (-2.0, 20.0, 2.0, 2.0),
+                        (-0.0, 20.0, 2.0, 2.0),
                     ];
 
                     let rects = rects
                         .into_iter()
-                        .chain((2..64).map(|idx| (0.0, idx as f32 * 5.0, 2.0, 2.0)));
+                        .chain((5..64).map(|idx| (0.0, idx as f32 * 5.0, 2.0, 2.0)));
 
                     for (x, y, width, height) in rects {
                         let rect = match axis {
@@ -1128,6 +1133,9 @@ pub(super) mod tests {
 
                 let ordinals = component_ordinals(&optimized);
 
+                // +0.0 is greater than -0.0 in ScaledPixels ordering on either axis.
+                assert!(ordinals.contains(&vec![6, 7]));
+
                 let expected = match overlap {
                     CandidateOverlap::Closed => [vec![0, 2, 3], vec![1], vec![4, 5]],
                     CandidateOverlap::Strict => [vec![0, 2, 3], vec![1], vec![4]],
@@ -1160,7 +1168,7 @@ pub(super) mod tests {
                 let rect = bounds(x, idx as f32 * 10.0, 10.0, 2.0);
 
                 let options = MergeSourceOptions {
-                    behavior: MergeBehaviorId(1),
+                    behavior: LIQUID_MERGE_BEHAVIOR,
                     connects: |first, second| {
                         CALLS.with_borrow_mut(|calls| {
                             calls.push((first.minimum.x.0, second.minimum.x.0));
@@ -1203,37 +1211,35 @@ pub(super) mod tests {
         UnionColumn,
         Row,
         Grid,
+        Chain,
         LongThin,
         Dense,
         Unrelated,
         ParentChild,
     }
 
-    fn record_sweep_layout(
-        scene: &mut Scene,
-        layout: SweepLayout,
-        count: usize,
-        overlap: Option<CandidateOverlap>,
-    ) {
-        let span = count as f32 * 5.0;
-        let mask = bounds(-5.0, -5.0, span + 10.0, span + 10.0);
+    fn record_sweep_layout(scene: &mut Scene, layout: SweepLayout, count: usize, optimized: bool) {
+        let span = count as f32 * 80.0;
+        let mask = bounds(-30.0, -30.0, span + 60.0, span + 60.0);
         let columns = (count as f32).sqrt().ceil() as usize;
 
         for idx in 0..count {
-            let offset = idx as f32 * 5.0;
+            let offset = idx as f32 * 80.0;
 
             let rect = match layout {
-                SweepLayout::Column | SweepLayout::UnionColumn => bounds(0.0, offset, 2.0, 2.0),
-                SweepLayout::Row => bounds(offset, 0.0, 2.0, 2.0),
-                SweepLayout::LongThin if idx == 0 => bounds(0.0, 0.0, span, 2.0),
+                SweepLayout::UnionColumn => bounds(0.0, idx as f32 * 5.0, 2.0, 2.0),
+                SweepLayout::Column => bounds(0.0, offset, 20.0, 20.0),
+                SweepLayout::Row => bounds(offset, 0.0, 20.0, 20.0),
+                SweepLayout::Chain => bounds(idx as f32 * 60.0, 0.0, 20.0, 20.0),
+                SweepLayout::LongThin if idx == 0 => bounds(0.0, 0.0, span, 20.0),
                 SweepLayout::Grid | SweepLayout::LongThin => bounds(
-                    (idx % columns) as f32 * 5.0,
-                    (idx / columns) as f32 * 5.0,
-                    2.0,
-                    2.0,
+                    (idx % columns) as f32 * 80.0,
+                    (idx / columns) as f32 * 80.0,
+                    20.0,
+                    20.0,
                 ),
                 SweepLayout::Dense | SweepLayout::Unrelated | SweepLayout::ParentChild => {
-                    bounds(0.0, 0.0, 2.0, 2.0)
+                    bounds(0.0, 0.0, 20.0, 20.0)
                 }
             };
 
@@ -1246,24 +1252,27 @@ pub(super) mod tests {
                 _ => {}
             }
 
-            let source = source_at(rect, mask);
+            let quad = source_at(rect, mask).quad;
+            let blend_radius = ScaledPixels(8.0);
+            let reach = ScaledPixels(24.0);
 
-            if matches!(layout, SweepLayout::UnionColumn) {
-                let quad = source.quad;
-
-                let member = if overlap.is_some() {
-                    scene.register_union_box(quad, rect.into())
-                } else {
+            let member = match (matches!(layout, SweepLayout::UnionColumn), optimized) {
+                (true, true) => scene.register_union_box(quad, rect.into()),
+                (true, false) => {
                     let (source, options) = prepare_union_merge_box(quad, rect.into());
 
                     scene.register_merge_box_with_options(source, options)
                 }
-                .unwrap();
+                (false, true) => scene.register_liquid_box(quad, blend_radius, reach),
+                (false, false) => {
+                    let (source, options) = prepare_liquid_merge_box(quad, blend_radius, reach);
 
-                paint_both_phases(scene, member);
-            } else {
-                paint_with_overlap(scene, source, overlap);
+                    scene.register_merge_box_with_options(source, options)
+                }
             }
+            .unwrap();
+
+            paint_both_phases(scene, member);
 
             match layout {
                 SweepLayout::Unrelated => {
@@ -1284,10 +1293,9 @@ pub(super) mod tests {
     fn benchmark_candidate_sweep() {
         const SAMPLES: usize = 21;
 
-        let policies = [None, Some(CandidateOverlap::Strict)];
         let mut scenes = [Scene::default(), Scene::default()];
 
-        println!("layout,members,policy,median_us,expiry_entries,pair_visits,callbacks,joins");
+        println!("layout,members,policy,compile_us,expiry_entries,pair_visits,callbacks,joins");
 
         for count in [32, 128, 512, 2048] {
             for layout in [
@@ -1295,6 +1303,7 @@ pub(super) mod tests {
                 SweepLayout::UnionColumn,
                 SweepLayout::Row,
                 SweepLayout::Grid,
+                SweepLayout::Chain,
                 SweepLayout::LongThin,
                 SweepLayout::Dense,
                 SweepLayout::Unrelated,
@@ -1303,11 +1312,11 @@ pub(super) mod tests {
                 let mut timings = [Vec::with_capacity(SAMPLES), Vec::with_capacity(SAMPLES)];
 
                 for sample_idx in 0..=SAMPLES {
-                    for offset in 0..policies.len() {
-                        let idx = (sample_idx + offset) % policies.len();
+                    for offset in 0..scenes.len() {
+                        let idx = (sample_idx + offset) % scenes.len();
                         let scene = &mut scenes[idx];
                         scene.clear();
-                        record_sweep_layout(scene, layout, count, policies[idx]);
+                        record_sweep_layout(scene, layout, count, idx == 1);
 
                         let start = Instant::now();
                         scene.finish();

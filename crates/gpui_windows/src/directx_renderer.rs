@@ -2873,10 +2873,11 @@ mod tests {
     use anyhow::Result;
     use gpui::{
         AtlasKey, AtlasTile, BackdropFilter, BorderStyle, Bounds, ContentMask, Corners,
-        DevicePixels, Edges, FilterBoundary, ImageId, MonochromeSprite, PlatformAtlas, Point,
-        PolychromeSprite, PrimitiveBatch, Quad, RenderCommand, RenderImageParams, RenderSvgParams,
-        ScaledFilter, ScaledPixels, Scene, ShaderBool, Size, WindowBackgroundAppearance, hsla, rgb,
-        rgb_to_hsla, solid_background, test::interleaved_merge_scene_with, white,
+        DevicePixels, Edges, FilterBoundary, ImageId, MergeMemberId, MonochromeSprite,
+        PlatformAtlas, Point, PolychromeSprite, PrimitiveBatch, Quad, RenderCommand,
+        RenderImageParams, RenderSvgParams, ScaledFilter, ScaledPixels, Scene, ShaderBool, Size,
+        WindowBackgroundAppearance, hsla, rgb, rgb_to_hsla, solid_background,
+        test::interleaved_merge_scene_with, white,
     };
     use smallvec::{SmallVec, smallvec};
     use std::borrow::Cow;
@@ -3230,7 +3231,24 @@ mod tests {
             height: DevicePixels(100),
         })?;
 
-        for member_spacing in [26.0, 18.0] {
+        type Register = fn(&mut Scene, Quad) -> MergeMemberId;
+
+        let cases: [(Register, f32); 2] = [
+            (
+                |scene, quad| {
+                    scene
+                        .register_liquid_box(quad, ScaledPixels(8.), ScaledPixels(24.))
+                        .unwrap()
+                },
+                26.0,
+            ),
+            (
+                |scene, quad| scene.register_union_box(quad, quad.bounds.into()).unwrap(),
+                18.0,
+            ),
+        ];
+
+        for (register, member_spacing) in cases {
             for blur in [0.0, 2.0] {
                 let scene = interleaved_merge_scene_with(
                     Quad {
@@ -3246,16 +3264,13 @@ mod tests {
                     member_spacing,
                     gpui::black().into(),
                     Some(ScaledPixels(blur)),
-                    |scene, quad| scene.register_union_box(quad, quad.bounds.into()).unwrap(),
+                    register,
                 );
                 let image = renderer.render_to_image(&scene, WindowBackgroundAppearance::Opaque)?;
 
                 for x in [26, 88, 150] {
                     let pixel = image.get_pixel(x, 40).0;
-                    assert!(
-                        pixel[0].abs_diff(64) <= 3,
-                        "spacing {member_spacing}, blur {blur}, x {x}: {pixel:?}"
-                    );
+                    assert!(pixel[0].abs_diff(64) <= 3, "blur {blur}, x {x}: {pixel:?}");
                     assert!(pixel[1] <= 1 && pixel[2] <= 1);
                 }
             }

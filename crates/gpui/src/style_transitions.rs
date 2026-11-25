@@ -188,6 +188,7 @@ pub(crate) struct StyleTransitionState {
     gap: SizeTransitionState<DefiniteLength>,
     corner_radii: CornersTransitionState<AbsoluteLength>,
     corner_smoothing: Option<StyleTransitionPropertyState<f32>>,
+    merge_blend_radius: Option<StyleTransitionPropertyState<Pixels>>,
     scrollbar_width: Option<StyleTransitionPropertyState<AbsoluteLength>>,
     aspect_ratio: Option<StyleTransitionPropertyState<f32>>,
     flex_basis: Option<StyleTransitionPropertyState<Length>>,
@@ -538,10 +539,44 @@ mod tests {
     use super::*;
     use crate::{
         AbsoluteLength, AnyWindowHandle, Bounds, Corners, DefiniteLength, Edges, FocusHandle,
-        InputEvent as _, Length, Motion, MotionDurationExt, MouseButton, MouseDownEvent,
+        InputEvent as _, Length, MergeMode, Motion, MotionDurationExt, MouseButton, MouseDownEvent,
         MouseUpEvent, Pixels, SpringConfig, Style, TestAppContext, Window, blue, canvas, div,
         ease_in_out, point, prelude::*, px, red, relative, rems, size,
     };
+
+    #[test]
+    fn merge_material_radius_transitions_while_mode_changes_discretely() {
+        let started_at = Instant::now();
+        let context = StyleTransitionContext::new(None, px(16.));
+        let transitions = StyleTransitions::new().merge_blend_radius(Duration::from_secs(1));
+        let mut state = StyleTransitionState::default();
+        let mut style = Style::default();
+        assert!(!transitions.apply(&mut style, &mut state, context, started_at, false));
+
+        for (millis, mode, radius, active) in [
+            (0, MergeMode::Liquid, 8., true),
+            (500, MergeMode::Union, 16., true),
+            (1_000, MergeMode::None, 24., false),
+        ] {
+            style.merge = mode;
+            style.merge_blend_radius = px(24.);
+
+            assert_eq!(
+                transitions.apply(
+                    &mut style,
+                    &mut state,
+                    context,
+                    started_at + Duration::from_millis(millis),
+                    false,
+                ),
+                active,
+                "at {millis} ms"
+            );
+
+            assert_eq!(style.merge, mode);
+            assert_eq!(style.merge_blend_radius, px(radius));
+        }
+    }
 
     #[derive(Clone, Debug, Default, PartialEq)]
     struct EndpointBiased(f32);

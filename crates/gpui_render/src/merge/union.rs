@@ -1402,7 +1402,7 @@ mod tests {
     use crate::merge::{CELL_BYTES, HEADER_CELLS, MergeTable, testing::MERGE_TEST_LOCK};
     use crate::shaders::common::{GLOBALS, GlobalUniforms, ShaderBool};
     use crate::shaders::merge::{
-        MERGE_CELLS, MergeVarying, evaluate_merge, merge_source, merge_word,
+        MERGE_CELLS, MergeVarying, evaluate_merge, merge_quad, merge_source, merge_word,
     };
     use crate::shaders::quad::rounded_dash_position;
     use gpui::{
@@ -1995,7 +1995,7 @@ mod tests {
         MERGE_CELLS.set(RuntimeArray { data: table.cells });
         let later = merge_source(2);
 
-        assert_eq!(later.quad.border_style, ShaderBorderStyle::Dashed);
+        assert_eq!(merge_quad(2).border_style, ShaderBorderStyle::Dashed);
         assert_eq!(merge_word(later.payload_start, 2), header_cells as u32);
         assert_eq!(merge_word(later.payload_start, 3), segment_count);
     }

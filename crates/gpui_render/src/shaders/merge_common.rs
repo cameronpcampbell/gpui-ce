@@ -11,6 +11,9 @@ mod source {
     pub const MERGE_RECORD_CELLS: u32 = 18u32;
     pub const MERGE_BOUNDS_WORD: u32 = 4u32;
     pub const MERGE_BORDER_WIDTHS_WORD: u32 = 56u32;
+    pub const MERGE_RASTER_BOUNDS_WORD: u32 = 62u32;
+    pub const MERGE_COMPONENT_START_WORD: u32 = 66u32;
+    pub const MERGE_BEHAVIOR_WORD: u32 = 68u32;
     pub const MERGE_PAYLOAD_START_WORD: u32 = 69u32;
     pub const MERGE_BORDER_ORDER_WORD: u32 = 70u32;
 
@@ -22,23 +25,30 @@ mod source {
 
     storage!(group(1), binding(0), MERGE_CELLS: RuntimeArray<MergeCell>);
 
-    #[repr(C)]
+    // Keep Quad separate so packed merge decoding fits WebGL2's struct nesting limit.
     #[derive(Clone, Copy, Wgsl)]
-    pub struct MergeGpuRecord {
-        pub quad: Quad,
+    pub struct MergeSource {
+        pub source_idx: u32,
         pub raster_bounds: Bounds,
         pub component_start: u32,
         pub component_count: u32,
         pub behavior: u32,
         pub payload_start: u32,
         pub border_order: u32,
-        pub padding: u32,
     }
 
     pub fn merge_word(base: u32, word: u32) -> u32 {
         let cell_idx = base + word / 4u32;
 
         return get!(MERGE_CELLS)[cell_idx as usize].words[word % 4u32];
+    }
+
+    pub fn merge_range_item(range: Vec2u, idx: u32) -> u32 {
+        if range.x == 0u32 {
+            return idx;
+        }
+
+        return merge_word(range.x, idx);
     }
 
     pub fn merge_float(base: u32, word: u32) -> f32 {
@@ -111,14 +121,47 @@ mod source {
         };
     }
 
-    pub fn merge_source(source_idx: u32) -> MergeGpuRecord {
+    pub fn merge_component(base: u32) -> Vec2u {
+        return vec2u(
+            merge_word(base, MERGE_COMPONENT_START_WORD),
+            merge_word(base, MERGE_COMPONENT_START_WORD + 1u32),
+        );
+    }
+
+    pub fn merge_content_mask(base: u32) -> ContentMask {
+        let bounds = merge_bounds(base, 8u32);
+        let fade = merge_vector(base, 12u32);
+
+        return ContentMask {
+            bounds,
+            fade_out: Edges {
+                top: fade.x,
+                right: fade.y,
+                bottom: fade.z,
+                left: fade.w,
+            },
+        };
+    }
+
+    pub fn merge_source(source_idx: u32) -> MergeSource {
+        let base = source_idx * MERGE_RECORD_CELLS;
+
+        return MergeSource {
+            source_idx,
+            raster_bounds: merge_bounds(base, MERGE_RASTER_BOUNDS_WORD),
+            component_start: merge_word(base, MERGE_COMPONENT_START_WORD),
+            component_count: merge_word(base, MERGE_COMPONENT_START_WORD + 1u32),
+            behavior: merge_word(base, MERGE_BEHAVIOR_WORD),
+            payload_start: merge_word(base, MERGE_PAYLOAD_START_WORD),
+            border_order: merge_word(base, MERGE_BORDER_ORDER_WORD),
+        };
+    }
+
+    pub fn merge_quad(source_idx: u32) -> Quad {
         let base = source_idx * MERGE_RECORD_CELLS;
         let bounds = merge_bounds(base, MERGE_BOUNDS_WORD);
-        let mask_bounds = merge_bounds(base, 8u32);
-        let fade = merge_vector(base, 12u32);
         let radii = merge_vector(base, 52u32);
         let widths = merge_vector(base, MERGE_BORDER_WIDTHS_WORD);
-        let raster_bounds = merge_bounds(base, 62u32);
 
         let mut border_style = BorderStyle::Solid;
 
@@ -126,52 +169,37 @@ mod source {
             border_style = BorderStyle::Dashed;
         }
 
-        return MergeGpuRecord {
-            quad: Quad {
-                order: 0u32,
-                border_style,
-                border_dashed_length: merge_float(base, 2u32),
-                border_dashed_gap: merge_float(base, 3u32),
-                bounds,
-                content_mask: ContentMask {
-                    bounds: mask_bounds,
-                    fade_out: Edges {
-                        top: fade.x,
-                        right: fade.y,
-                        bottom: fade.z,
-                        left: fade.w,
-                    },
-                },
-                background: merge_background(base, 16u32),
-                border_color: merge_background(base, 34u32),
-                corner_radii: Corners {
-                    top_left: radii.x,
-                    top_right: radii.y,
-                    bottom_right: radii.z,
-                    bottom_left: radii.w,
-                },
-                border_widths: Edges {
-                    top: widths.x,
-                    right: widths.y,
-                    bottom: widths.z,
-                    left: widths.w,
-                },
-                corner_smoothing: merge_float(base, 60u32),
-                padding: 0u32,
+        return Quad {
+            order: 0u32,
+            border_style,
+            border_dashed_length: merge_float(base, 2u32),
+            border_dashed_gap: merge_float(base, 3u32),
+            bounds,
+            content_mask: merge_content_mask(base),
+            background: merge_background(base, 16u32),
+            border_color: merge_background(base, 34u32),
+            corner_radii: Corners {
+                top_left: radii.x,
+                top_right: radii.y,
+                bottom_right: radii.z,
+                bottom_left: radii.w,
             },
-            raster_bounds,
-            component_start: merge_word(base, 66u32),
-            component_count: merge_word(base, 67u32),
-            behavior: merge_word(base, 68u32),
-            payload_start: merge_word(base, MERGE_PAYLOAD_START_WORD),
-            border_order: merge_word(base, MERGE_BORDER_ORDER_WORD),
+            border_widths: Edges {
+                top: widths.x,
+                right: widths.y,
+                bottom: widths.z,
+                left: widths.w,
+            },
+            corner_smoothing: merge_float(base, 60u32),
             padding: 0u32,
         };
     }
 
-    pub fn merge_corners(source: MergeGpuRecord) -> PreparedCorners {
-        let base = source.payload_start;
+    pub fn merge_corners(source: MergeSource) -> PreparedCorners {
+        return merge_corners_at(source.payload_start);
+    }
 
+    pub fn merge_corners_at(base: u32) -> PreparedCorners {
         return PreparedCorners {
             horizontal_reaches: merge_vector(base, 0u32),
             vertical_reaches: merge_vector(base, 4u32),
@@ -180,18 +208,22 @@ mod source {
         };
     }
 
-    pub fn merge_fill_power(source: MergeGpuRecord) -> f32 {
+    pub fn merge_fill_power(source: MergeSource) -> f32 {
         return merge_float(source.payload_start, 13u32);
     }
 
-    pub fn merge_paint(source: MergeGpuRecord, position: Vec2f, border: bool) -> Vec4f {
-        let mut background = source.quad.background;
+    pub fn merge_paint(source_idx: u32, position: Vec2f, border: bool) -> Vec4f {
+        let base = source_idx * MERGE_RECORD_CELLS;
+        let mut word = 16u32;
 
         if border {
-            background = source.quad.border_color;
+            word = 34u32;
         }
 
-        let paint = Paint::new(background, source.quad.bounds);
+        let paint = Paint::new(
+            merge_background(base, word),
+            merge_bounds(base, MERGE_BOUNDS_WORD),
+        );
 
         return paint_color(paint, position, prepare_paint(paint));
     }
@@ -210,10 +242,10 @@ mod source {
         #[builtin(vertex_index)] vertex_id: u32,
         #[builtin(instance_index)] instance_id: u32,
     ) -> MergeVarying {
-        let source = merge_source(instance_id);
+        let bounds = merge_bounds(instance_id * MERGE_RECORD_CELLS, MERGE_RASTER_BOUNDS_WORD);
 
         return MergeVarying {
-            position: rectangle_vertex(vertex_id, source.raster_bounds).clip_position,
+            position: rectangle_vertex(vertex_id, bounds).clip_position,
             source_idx: instance_id,
         };
     }
