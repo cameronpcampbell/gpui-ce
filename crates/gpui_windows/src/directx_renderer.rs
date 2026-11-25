@@ -12,10 +12,12 @@ use gpui_render::{
         BlurAxis, BlurKernel, BlurUniforms, FilterCompositeClip,
         GAUSSIAN_CUTOFF_STANDARD_DEVIATIONS, downsampled_dimension,
     },
+    merge::MergeTable,
     path_types::{PathRasterizationVertex, PathSprite},
     shaders::{
         common::{FontRasterizationUniforms, GlobalUniforms, ShaderBool, SurfaceColorFormat},
         interface as shader_interface,
+        merge::MergeCell,
         surface::SurfaceUniforms,
     },
 };
@@ -90,6 +92,8 @@ pub(crate) struct DirectXRenderer {
     active_render_target: Option<ID3D11RenderTargetView>,
     path_rasterization_vertices: Vec<PathRasterizationVertex>,
     path_sprites: Vec<PathSprite>,
+    merge_quad_upload: Vec<Quad>,
+    merge: MergeTable,
 }
 
 /// Direct3D objects
@@ -168,6 +172,7 @@ struct BlurResources {
 struct DirectXRenderPipelines {
     shadow_pipeline: PipelineState<Shadow>,
     quad_pipeline: PipelineState<Quad>,
+    merge_pipeline: PipelineState<MergeCell>,
     path_rasterization_pipeline: PipelineState<PathRasterizationVertex>,
     path_sprite_pipeline: PipelineState<PathSprite>,
     underline_pipeline: PipelineState<Underline>,
@@ -317,6 +322,8 @@ impl DirectXRenderer {
             active_render_target: None,
             path_rasterization_vertices: Vec::new(),
             path_sprites: Vec::new(),
+            merge_quad_upload: Vec::new(),
+            merge: Default::default(),
         })
     }
 
@@ -567,6 +574,34 @@ impl DirectXRenderer {
                 RenderCommand::Batch(PrimitiveBatch::Quads { range, smoothed }) => {
                     self.draw_quads(instance_range(range)?, *smoothed)
                 }
+
+                RenderCommand::Batch(PrimitiveBatch::Merge { range, smoothed }) => {
+                    for draw_idx in range.clone() {
+                        let draw = &scene.merge_draws[draw_idx];
+
+                        if self.merge.falls_back(draw.record_index) {
+                            let quad_idx = scene
+                                .quads
+                                .len()
+                                .checked_add(draw_idx)
+                                .context("merge fallback index overflow")?;
+
+                            self.draw_quads(instance_range(&(quad_idx..quad_idx + 1))?, *smoothed)?;
+
+                            continue;
+                        }
+
+                        self.pipelines.merge_pipeline.draw_instances_variant(
+                            &self.frame_bindings()?,
+                            None,
+                            instance_range(&(draw.record_index..draw.record_index + 1))?,
+                            draw.phase == MergePhase::Border,
+                        )?;
+                    }
+
+                    Ok(())
+                }
+
                 RenderCommand::Batch(PrimitiveBatch::Paths {
                     range,
                     rasterization_vertex_count,
@@ -848,11 +883,33 @@ impl DirectXRenderer {
             )?;
         }
 
-        if !scene.quads.is_empty() {
+        self.merge.prepare(scene, MAX_INSTANCE_BUFFER_SIZE);
+
+        if !self.merge.cells.is_empty() {
+            self.pipelines.merge_pipeline.update_buffer(
+                &devices.device,
+                &devices.device_context,
+                &self.merge.cells,
+            )?;
+        }
+
+        self.merge_quad_upload.clear();
+
+        let quads = if scene.merge_draws.is_empty() {
+            &scene.quads
+        } else {
+            self.merge_quad_upload.extend_from_slice(&scene.quads);
+            self.merge_quad_upload
+                .extend(scene.merge_draws.iter().map(|draw| draw.quad));
+
+            &self.merge_quad_upload
+        };
+
+        if !quads.is_empty() {
             self.pipelines.quad_pipeline.update_buffer(
                 &devices.device,
                 &devices.device_context,
-                &scene.quads,
+                quads,
             )?;
         }
 
@@ -1617,6 +1674,14 @@ impl DirectXRenderPipelines {
             create_blend_state(device)?,
         )?
         .with_variant(device, ShaderModule::SmoothedShadow)?;
+        let merge_pipeline = PipelineState::new(
+            device,
+            "merge_pipeline",
+            ShaderModule::MergeFill,
+            1,
+            create_blend_state(device)?,
+        )?
+        .with_variant(device, ShaderModule::MergeBorder)?;
         let quad_pipeline = PipelineState::new(
             device,
             "quad_pipeline",
@@ -1701,6 +1766,7 @@ impl DirectXRenderPipelines {
         Ok(Self {
             shadow_pipeline,
             quad_pipeline,
+            merge_pipeline,
             path_rasterization_pipeline,
             path_sprite_pipeline,
             underline_pipeline,
@@ -2499,6 +2565,8 @@ pub(crate) mod shader_resources {
     #[derive(Copy, Clone, Debug, Eq, PartialEq)]
     pub(crate) enum ShaderModule {
         Quad,
+        MergeFill,
+        MergeBorder,
         SmoothedQuad,
         Shadow,
         SmoothedShadow,
@@ -2520,6 +2588,8 @@ pub(crate) mod shader_resources {
         pub(crate) fn shader(self) -> &'static NativeShader {
             let label = match self {
                 Self::Quad => "quads",
+                Self::MergeFill => "merge_fill",
+                Self::MergeBorder => "merge_border",
                 Self::SmoothedQuad => "smoothed_quads",
                 Self::Shadow => "shadows",
                 Self::SmoothedShadow => "smoothed_shadows",

@@ -1,4 +1,67 @@
 use super::*;
+use crate::merge::testing::MERGE_TEST_LOCK;
+use gpui::{Bounds, Edges, MergeGpuRecord, Quad, ScaledPixels, point, size};
+use std::array::from_fn;
+use wgsl_rs::std::{RuntimeArray, Vec4u};
+
+#[test]
+fn packed_merge_headers_decode_with_the_host_stride() {
+    let _guard = MERGE_TEST_LOCK.lock().unwrap();
+
+    let records = [0.0, 100.0].map(|offset| {
+        let bounds = Bounds::new(
+            point(ScaledPixels(offset + 2.5), ScaledPixels(4.25)),
+            size(ScaledPixels(20.0), ScaledPixels(30.0)),
+        );
+
+        MergeGpuRecord {
+            quad: Quad {
+                bounds,
+                border_widths: Edges::all(ScaledPixels(0.35)),
+                corner_smoothing: 0.6,
+                ..Default::default()
+            },
+            raster_bounds: bounds.dilate(ScaledPixels(12.0)),
+            component_start: 7,
+            component_count: 3,
+            behavior: 2,
+            payload_start: 60,
+            border_order: 10,
+            padding: 0,
+        }
+    });
+
+    let cells = interface::slice_as_bytes(&records)
+        .chunks_exact(16)
+        .map(|chunk| merge::MergeCell {
+            words: Vec4u::from_array(from_fn(|idx| {
+                u32::from_ne_bytes(chunk[idx * 4..idx * 4 + 4].try_into().unwrap())
+            })),
+        })
+        .collect();
+
+    merge::MERGE_CELLS.set(RuntimeArray { data: cells });
+
+    for (idx, record) in records.iter().enumerate() {
+        let decoded = merge::merge_source(idx as u32);
+        assert_eq!(decoded.quad.bounds.origin.x, record.quad.bounds.origin.x.0);
+        assert_eq!(decoded.quad.border_widths.top, 0.35);
+        assert_eq!(decoded.quad.corner_smoothing, 0.6);
+        assert_eq!(
+            decoded.raster_bounds.origin.x,
+            record.raster_bounds.origin.x.0
+        );
+        assert_eq!(
+            decoded.raster_bounds.size.y,
+            record.raster_bounds.size.height.0
+        );
+        assert_eq!(decoded.component_start, record.component_start);
+        assert_eq!(decoded.component_count, record.component_count);
+        assert_eq!(decoded.behavior, record.behavior);
+        assert_eq!(decoded.payload_start, record.payload_start);
+        assert_eq!(decoded.border_order, record.border_order);
+    }
+}
 
 #[test]
 fn validates_subpixel_shader() {
@@ -87,6 +150,7 @@ fn vertex_output_shape(module: &naga::Module, entry_name: &str) -> (usize, u32) 
 fn ordinary_vertex_interfaces_stay_within_compact_budgets() {
     let module = naga::front::wgsl::parse_str(&base::WGSL_SOURCE.wgsl_source().unwrap()).unwrap();
     for (entry, maximum_shape) in [
+        ("vertex_merge", (1, 1)),
         ("vertex_quad", (8, 29)),
         ("vertex_shadow", (5, 17)),
         ("vertex_polychrome_sprite", (3, 7)),
@@ -120,6 +184,11 @@ fn scene_instance_storage_sizes_are_bounded() {
 
 #[test]
 fn shader_buffer_layouts_match_host_layouts() {
+    assert_eq!(
+        std::mem::size_of::<gpui::MergeGpuRecord>(),
+        merge::MERGE_RECORD_CELLS as usize * std::mem::size_of::<merge::MergeCell>()
+    );
+
     let modules = [
         crate::artifacts::BASE_WGSL,
         crate::artifacts::SUBPIXEL_DUAL_SOURCE_WGSL,

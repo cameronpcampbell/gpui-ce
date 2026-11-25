@@ -8,13 +8,17 @@ use crate::{
     AtlasTextureId, AtlasTile, Background, Bounds, ContentMask, Corners, Edges, Pixels, Point,
     Radians, ScaledFilter, ScaledPixels, Size, bounds_tree::BoundsTree, point,
 };
+use itertools::Itertools;
 use smallvec::SmallVec;
 use std::{
     fmt::Debug,
-    iter::Peekable,
+    iter::{Enumerate, Peekable},
     ops::{Add, Range, Sub},
     slice,
 };
+
+mod merge;
+pub use merge::*;
 
 mod plan;
 pub use plan::*;
@@ -64,6 +68,10 @@ pub struct Scene {
     primitive_bounds: BoundsTree<ScaledPixels>,
     layer_stack: Vec<Option<DrawOrder>>,
     filter_depth: usize,
+    merge: merge::MergeState,
+    pub merge_records: Vec<MergeRecord>,
+    pub merge_components: Vec<MergeComponent>,
+    pub merge_draws: Vec<MergeDraw>,
     pub shadows: Vec<Shadow>,
     pub quads: Vec<Quad>,
     pub paths: Vec<Path<ScaledPixels>>,
@@ -86,6 +94,10 @@ impl Scene {
         self.primitive_bounds.clear();
         self.layer_stack.clear();
         self.filter_depth = 0;
+        self.merge.clear();
+        self.merge_records.clear();
+        self.merge_components.clear();
+        self.merge_draws.clear();
         self.paths.clear();
         self.shadows.clear();
         self.quads.clear();
@@ -107,8 +119,12 @@ impl Scene {
 
     pub fn push_layer(&mut self, bounds: Bounds<ScaledPixels>) {
         self.is_finished = false;
-        let order = self.primitive_bounds.insert(bounds);
-        self.layer_stack.push(Some(order));
+        let order = if self.merge.normal_ordering {
+            None
+        } else {
+            Some(self.primitive_bounds.insert(bounds))
+        };
+        self.layer_stack.push(order);
         self.paint_operations
             .push(PaintOperation::StartLayer(bounds));
     }
@@ -127,6 +143,8 @@ impl Scene {
         self.is_finished = false;
         let floor = self.primitive_bounds.max_order() + 1;
         self.primitive_bounds.set_order_floor(floor);
+        self.merge.advance_epoch();
+        self.paint_operations.push(PaintOperation::RaiseOrderFloor);
     }
 
     pub(crate) fn is_in_filter_group(&self) -> bool {
@@ -221,6 +239,8 @@ impl Scene {
             }
             Primitive::FilterBoundary(boundary) => {
                 boundary.order = order;
+                self.merge
+                    .filter_boundary(boundary.is_start, boundary.opacity);
                 // Every boundary breaks active layer batching and starts a new order segment.
                 self.layer_stack.fill(None);
                 self.primitive_bounds.set_order_floor(order + 1);
@@ -241,15 +261,33 @@ impl Scene {
 
     pub fn replay(&mut self, range: Range<usize>, prev_scene: &Scene) {
         for operation in &prev_scene.paint_operations[range] {
-            match operation {
-                PaintOperation::Primitive(primitive) => self.insert_primitive(primitive.clone()),
-                PaintOperation::StartLayer(bounds) => self.push_layer(*bounds),
-                PaintOperation::EndLayer => self.pop_layer(),
+            self.replay_operation(operation, prev_scene);
+        }
+    }
+
+    fn replay_operation(&mut self, operation: &PaintOperation, previous: &Scene) {
+        match operation {
+            PaintOperation::Primitive(primitive) => self.insert_primitive(primitive.clone()),
+            PaintOperation::StartLayer(bounds) => self.push_layer(*bounds),
+            PaintOperation::EndLayer => self.pop_layer(),
+            PaintOperation::RaiseOrderFloor => self.raise_order_floor(),
+            PaintOperation::AdvanceMergeOverlayEpoch => self.advance_merge_overlay_epoch(),
+            PaintOperation::BeginMergeNode(node) => self.replay_begin_merge_node(*node, previous),
+            PaintOperation::EndMergeNode(node) => self.replay_end_merge_node(*node, previous),
+            PaintOperation::RegisterMerge(member) => {
+                self.replay_merge_member(*member, previous);
+            }
+
+            PaintOperation::MergePhase { member, phase } => {
+                if let Some(member) = self.replay_merge_member(*member, previous) {
+                    self.paint_merge_phase(member, *phase);
+                }
             }
         }
     }
 
     pub fn finish(&mut self) {
+        self.finish_merge();
         self.shadows.sort_by_key(|shadow| shadow.order);
         self.quads.sort_by_key(|quad| quad.order);
         self.paths.sort_by_key(|path| path.order);
@@ -369,6 +407,7 @@ pub(crate) enum PrimitiveKind {
     Shadow,
     #[default]
     Quad,
+    Merge,
     Path,
     Underline,
     MonochromeSprite,
@@ -385,6 +424,15 @@ pub(crate) enum PaintOperation {
     Primitive(Primitive),
     StartLayer(Bounds<ScaledPixels>),
     EndLayer,
+    RaiseOrderFloor,
+    AdvanceMergeOverlayEpoch,
+    BeginMergeNode(usize),
+    EndMergeNode(usize),
+    RegisterMerge(MergeMemberId),
+    MergePhase {
+        member: MergeMemberId,
+        phase: MergePhase,
+    },
 }
 
 #[derive(Clone)]
@@ -435,6 +483,8 @@ impl Primitive {
     }
 }
 
+type BatchCursor<'a, Item> = Peekable<Enumerate<slice::Iter<'a, Item>>>;
+
 #[cfg_attr(
     all(
         any(target_os = "linux", target_os = "freebsd"),
@@ -443,53 +493,35 @@ impl Primitive {
     allow(dead_code)
 )]
 struct BatchIterator<'a> {
-    shadows_start: usize,
-    shadows_iter: Peekable<slice::Iter<'a, Shadow>>,
-    quads_start: usize,
-    quads_iter: Peekable<slice::Iter<'a, Quad>>,
-    paths_start: usize,
+    shadows_iter: BatchCursor<'a, Shadow>,
+    quads_iter: BatchCursor<'a, Quad>,
+    merge_iter: BatchCursor<'a, MergeDraw>,
     paths: &'a [Path<ScaledPixels>],
-    paths_iter: Peekable<slice::Iter<'a, Path<ScaledPixels>>>,
-    underlines_start: usize,
-    underlines_iter: Peekable<slice::Iter<'a, Underline>>,
-    monochrome_sprites_start: usize,
-    monochrome_sprites_iter: Peekable<slice::Iter<'a, MonochromeSprite>>,
-    subpixel_sprites_start: usize,
-    subpixel_sprites_iter: Peekable<slice::Iter<'a, SubpixelSprite>>,
-    polychrome_sprites_start: usize,
-    polychrome_sprites_iter: Peekable<slice::Iter<'a, PolychromeSprite>>,
-    surfaces_start: usize,
-    surfaces_iter: Peekable<slice::Iter<'a, PaintSurface>>,
-    backdrop_filters_start: usize,
-    backdrop_filters_iter: Peekable<slice::Iter<'a, BackdropFilter>>,
-    filter_boundaries_start: usize,
-    filter_boundaries_iter: Peekable<slice::Iter<'a, FilterBoundary>>,
+    paths_iter: BatchCursor<'a, Path<ScaledPixels>>,
+    underlines_iter: BatchCursor<'a, Underline>,
+    monochrome_sprites_iter: BatchCursor<'a, MonochromeSprite>,
+    subpixel_sprites_iter: BatchCursor<'a, SubpixelSprite>,
+    polychrome_sprites_iter: BatchCursor<'a, PolychromeSprite>,
+    surfaces_iter: BatchCursor<'a, PaintSurface>,
+    backdrop_filters_iter: BatchCursor<'a, BackdropFilter>,
+    filter_boundaries_iter: BatchCursor<'a, FilterBoundary>,
 }
 
 impl<'a> BatchIterator<'a> {
     fn new(scene: &'a Scene) -> Self {
         Self {
-            shadows_start: 0,
-            shadows_iter: scene.shadows.iter().peekable(),
-            quads_start: 0,
-            quads_iter: scene.quads.iter().peekable(),
-            paths_start: 0,
+            shadows_iter: scene.shadows.iter().enumerate().peekable(),
+            quads_iter: scene.quads.iter().enumerate().peekable(),
+            merge_iter: scene.merge_draws.iter().enumerate().peekable(),
             paths: &scene.paths,
-            paths_iter: scene.paths.iter().peekable(),
-            underlines_start: 0,
-            underlines_iter: scene.underlines.iter().peekable(),
-            monochrome_sprites_start: 0,
-            monochrome_sprites_iter: scene.monochrome_sprites.iter().peekable(),
-            subpixel_sprites_start: 0,
-            subpixel_sprites_iter: scene.subpixel_sprites.iter().peekable(),
-            polychrome_sprites_start: 0,
-            polychrome_sprites_iter: scene.polychrome_sprites.iter().peekable(),
-            surfaces_start: 0,
-            surfaces_iter: scene.surfaces.iter().peekable(),
-            backdrop_filters_start: 0,
-            backdrop_filters_iter: scene.backdrop_filters.iter().peekable(),
-            filter_boundaries_start: 0,
-            filter_boundaries_iter: scene.filter_boundaries.iter().peekable(),
+            paths_iter: scene.paths.iter().enumerate().peekable(),
+            underlines_iter: scene.underlines.iter().enumerate().peekable(),
+            monochrome_sprites_iter: scene.monochrome_sprites.iter().enumerate().peekable(),
+            subpixel_sprites_iter: scene.subpixel_sprites.iter().enumerate().peekable(),
+            polychrome_sprites_iter: scene.polychrome_sprites.iter().enumerate().peekable(),
+            surfaces_iter: scene.surfaces.iter().enumerate().peekable(),
+            backdrop_filters_iter: scene.backdrop_filters.iter().enumerate().peekable(),
+            filter_boundaries_iter: scene.filter_boundaries.iter().enumerate().peekable(),
         }
     }
 }
@@ -506,52 +538,89 @@ fn has_corner_smoothing(corner_smoothing: f32) -> bool {
     corner_smoothing > 0.0
 }
 
+fn take_batch_range<Item>(
+    iter: &mut BatchCursor<'_, Item>,
+    mut predicate: impl FnMut(&Item) -> bool,
+) -> Range<usize> {
+    let (start, _item) = iter.next().unwrap();
+
+    let end = iter
+        .peeking_take_while(|(_idx, item)| predicate(item))
+        .last()
+        .map_or(start + 1, |(idx, _item)| idx + 1);
+
+    start..end
+}
+
 impl<'a> Iterator for BatchIterator<'a> {
     type Item = PrimitiveBatch;
 
     fn next(&mut self) -> Option<Self::Item> {
         let orders_and_kinds = [
             (
-                self.shadows_iter.peek().map(|s| s.order),
+                self.shadows_iter.peek().map(|(_idx, item)| item.order),
                 PrimitiveKind::Shadow,
             ),
-            (self.quads_iter.peek().map(|q| q.order), PrimitiveKind::Quad),
-            (self.paths_iter.peek().map(|q| q.order), PrimitiveKind::Path),
             (
-                self.underlines_iter.peek().map(|u| u.order),
+                self.quads_iter.peek().map(|(_idx, item)| item.order),
+                PrimitiveKind::Quad,
+            ),
+            (
+                self.merge_iter.peek().map(|(_idx, draw)| draw.order),
+                PrimitiveKind::Merge,
+            ),
+            (
+                self.paths_iter.peek().map(|(_idx, item)| item.order),
+                PrimitiveKind::Path,
+            ),
+            (
+                self.underlines_iter.peek().map(|(_idx, item)| item.order),
                 PrimitiveKind::Underline,
             ),
             (
-                self.monochrome_sprites_iter.peek().map(|s| s.order),
+                self.monochrome_sprites_iter
+                    .peek()
+                    .map(|(_idx, item)| item.order),
                 PrimitiveKind::MonochromeSprite,
             ),
             (
-                self.subpixel_sprites_iter.peek().map(|s| s.order),
+                self.subpixel_sprites_iter
+                    .peek()
+                    .map(|(_idx, item)| item.order),
                 PrimitiveKind::SubpixelSprite,
             ),
             (
-                self.polychrome_sprites_iter.peek().map(|s| s.order),
+                self.polychrome_sprites_iter
+                    .peek()
+                    .map(|(_idx, item)| item.order),
                 PrimitiveKind::PolychromeSprite,
             ),
             (
-                self.surfaces_iter.peek().map(|s| s.order),
+                self.surfaces_iter.peek().map(|(_idx, item)| item.order),
                 PrimitiveKind::Surface,
             ),
             (
-                self.backdrop_filters_iter.peek().map(|f| f.order),
+                self.backdrop_filters_iter
+                    .peek()
+                    .map(|(_idx, item)| item.order),
                 PrimitiveKind::BackdropFilter,
             ),
             (
-                self.filter_boundaries_iter.peek().map(|b| b.order),
+                self.filter_boundaries_iter
+                    .peek()
+                    .map(|(_idx, item)| item.order),
                 // The same vec yields both start and end markers; the discriminant decides
                 // where the next marker sorts relative to draw batches at an equal order
                 // (start before content, end after).
                 match self.filter_boundaries_iter.peek() {
-                    Some(boundary) if boundary.is_start => PrimitiveKind::FilterBoundaryStart,
+                    Some((_idx, boundary)) if boundary.is_start => {
+                        PrimitiveKind::FilterBoundaryStart
+                    }
                     _ => PrimitiveKind::FilterBoundaryEnd,
                 },
             ),
         ];
+
         // Find the two lowest live cursors in one fixed-size scan.
         let mut first = None;
         let mut second = None;
@@ -567,69 +636,52 @@ impl<'a> Iterator for BatchIterator<'a> {
                 second = Some(candidate);
             }
         }
+
         let (_, batch_kind) = first?;
         let max_order_and_kind = second;
 
         match batch_kind {
             PrimitiveKind::Shadow => {
-                let smoothed =
-                    has_corner_smoothing(self.shadows_iter.peek().unwrap().corner_smoothing);
-                let shadows_start = self.shadows_start;
-                let mut shadows_end = shadows_start + 1;
-                self.shadows_iter.next();
-                while self
-                    .shadows_iter
-                    .next_if(|shadow| {
-                        precedes_limit(shadow.order, batch_kind, max_order_and_kind)
-                            && has_corner_smoothing(shadow.corner_smoothing) == smoothed
-                    })
-                    .is_some()
-                {
-                    shadows_end += 1;
-                }
-                self.shadows_start = shadows_end;
-                Some(PrimitiveBatch::Shadows {
-                    range: shadows_start..shadows_end,
-                    smoothed,
-                })
+                let (_idx, shadow) = self.shadows_iter.peek().unwrap();
+                let smoothed = has_corner_smoothing(shadow.corner_smoothing);
+
+                let range = take_batch_range(&mut self.shadows_iter, |shadow| {
+                    precedes_limit(shadow.order, batch_kind, max_order_and_kind)
+                        && has_corner_smoothing(shadow.corner_smoothing) == smoothed
+                });
+
+                Some(PrimitiveBatch::Shadows { range, smoothed })
             }
             PrimitiveKind::Quad => {
-                let smoothed =
-                    has_corner_smoothing(self.quads_iter.peek().unwrap().corner_smoothing);
-                let quads_start = self.quads_start;
-                let mut quads_end = quads_start + 1;
-                self.quads_iter.next();
-                while self
-                    .quads_iter
-                    .next_if(|quad| {
-                        precedes_limit(quad.order, batch_kind, max_order_and_kind)
-                            && has_corner_smoothing(quad.corner_smoothing) == smoothed
-                    })
-                    .is_some()
-                {
-                    quads_end += 1;
-                }
-                self.quads_start = quads_end;
-                Some(PrimitiveBatch::Quads {
-                    range: quads_start..quads_end,
-                    smoothed,
-                })
+                let (_idx, quad) = self.quads_iter.peek().unwrap();
+                let smoothed = has_corner_smoothing(quad.corner_smoothing);
+
+                let range = take_batch_range(&mut self.quads_iter, |quad| {
+                    precedes_limit(quad.order, batch_kind, max_order_and_kind)
+                        && has_corner_smoothing(quad.corner_smoothing) == smoothed
+                });
+
+                Some(PrimitiveBatch::Quads { range, smoothed })
+            }
+            PrimitiveKind::Merge => {
+                let (_idx, draw) = self.merge_iter.peek().unwrap();
+                let smoothed = has_corner_smoothing(draw.quad.corner_smoothing);
+
+                let range = take_batch_range(&mut self.merge_iter, |draw| {
+                    precedes_limit(draw.order, batch_kind, max_order_and_kind)
+                        && has_corner_smoothing(draw.quad.corner_smoothing) == smoothed
+                });
+
+                Some(PrimitiveBatch::Merge { range, smoothed })
             }
             PrimitiveKind::Path => {
-                let paths_start = self.paths_start;
-                let mut paths_end = paths_start + 1;
-                self.paths_iter.next();
-                while self
-                    .paths_iter
-                    .next_if(|path| precedes_limit(path.order, batch_kind, max_order_and_kind))
-                    .is_some()
-                {
-                    paths_end += 1;
-                }
-                self.paths_start = paths_end;
-                let range = paths_start..paths_end;
+                let range = take_batch_range(&mut self.paths_iter, |path| {
+                    precedes_limit(path.order, batch_kind, max_order_and_kind)
+                });
+
                 let paths = &self.paths[range.clone()];
                 let rasterization_vertex_count = paths.iter().map(|path| path.vertices.len()).sum();
+
                 let sprite_count = if paths
                     .last()
                     .is_some_and(|path| path.order == paths[0].order)
@@ -638,6 +690,7 @@ impl<'a> Iterator for BatchIterator<'a> {
                 } else {
                     1
                 };
+
                 Some(PrimitiveBatch::Paths {
                     range,
                     rasterization_vertex_count,
@@ -645,127 +698,71 @@ impl<'a> Iterator for BatchIterator<'a> {
                 })
             }
             PrimitiveKind::Underline => {
-                let underlines_start = self.underlines_start;
-                let mut underlines_end = underlines_start + 1;
-                self.underlines_iter.next();
-                while self
-                    .underlines_iter
-                    .next_if(|underline| {
-                        precedes_limit(underline.order, batch_kind, max_order_and_kind)
-                    })
-                    .is_some()
-                {
-                    underlines_end += 1;
-                }
-                self.underlines_start = underlines_end;
-                Some(PrimitiveBatch::Underlines(underlines_start..underlines_end))
+                let range = take_batch_range(&mut self.underlines_iter, |underline| {
+                    precedes_limit(underline.order, batch_kind, max_order_and_kind)
+                });
+
+                Some(PrimitiveBatch::Underlines(range))
             }
             PrimitiveKind::MonochromeSprite => {
-                let texture_id = self.monochrome_sprites_iter.peek().unwrap().tile.texture_id;
-                let sprites_start = self.monochrome_sprites_start;
-                let mut sprites_end = sprites_start + 1;
-                self.monochrome_sprites_iter.next();
-                while self
-                    .monochrome_sprites_iter
-                    .next_if(|sprite| {
-                        precedes_limit(sprite.order, batch_kind, max_order_and_kind)
-                            && sprite.tile.texture_id == texture_id
-                    })
-                    .is_some()
-                {
-                    sprites_end += 1;
-                }
-                self.monochrome_sprites_start = sprites_end;
-                Some(PrimitiveBatch::MonochromeSprites {
-                    texture_id,
-                    range: sprites_start..sprites_end,
-                })
+                let (_idx, sprite) = self.monochrome_sprites_iter.peek().unwrap();
+                let texture_id = sprite.tile.texture_id;
+
+                let range = take_batch_range(&mut self.monochrome_sprites_iter, |sprite| {
+                    precedes_limit(sprite.order, batch_kind, max_order_and_kind)
+                        && sprite.tile.texture_id == texture_id
+                });
+
+                Some(PrimitiveBatch::MonochromeSprites { texture_id, range })
             }
             PrimitiveKind::SubpixelSprite => {
-                let texture_id = self.subpixel_sprites_iter.peek().unwrap().tile.texture_id;
-                let sprites_start = self.subpixel_sprites_start;
-                let mut sprites_end = sprites_start + 1;
-                self.subpixel_sprites_iter.next();
-                while self
-                    .subpixel_sprites_iter
-                    .next_if(|sprite| {
-                        precedes_limit(sprite.order, batch_kind, max_order_and_kind)
-                            && sprite.tile.texture_id == texture_id
-                    })
-                    .is_some()
-                {
-                    sprites_end += 1;
-                }
-                self.subpixel_sprites_start = sprites_end;
-                Some(PrimitiveBatch::SubpixelSprites {
-                    texture_id,
-                    range: sprites_start..sprites_end,
-                })
+                let (_idx, sprite) = self.subpixel_sprites_iter.peek().unwrap();
+                let texture_id = sprite.tile.texture_id;
+
+                let range = take_batch_range(&mut self.subpixel_sprites_iter, |sprite| {
+                    precedes_limit(sprite.order, batch_kind, max_order_and_kind)
+                        && sprite.tile.texture_id == texture_id
+                });
+
+                Some(PrimitiveBatch::SubpixelSprites { texture_id, range })
             }
             PrimitiveKind::PolychromeSprite => {
-                let first_sprite = self.polychrome_sprites_iter.peek().unwrap();
+                let (_idx, first_sprite) = self.polychrome_sprites_iter.peek().unwrap();
                 let texture_id = first_sprite.tile.texture_id;
                 let smoothed = has_corner_smoothing(first_sprite.corner_smoothing);
-                let sprites_start = self.polychrome_sprites_start;
-                let mut sprites_end = sprites_start + 1;
-                self.polychrome_sprites_iter.next();
-                while self
-                    .polychrome_sprites_iter
-                    .next_if(|sprite| {
-                        precedes_limit(sprite.order, batch_kind, max_order_and_kind)
-                            && sprite.tile.texture_id == texture_id
-                            && has_corner_smoothing(sprite.corner_smoothing) == smoothed
-                    })
-                    .is_some()
-                {
-                    sprites_end += 1;
-                }
-                self.polychrome_sprites_start = sprites_end;
+
+                let range = take_batch_range(&mut self.polychrome_sprites_iter, |sprite| {
+                    precedes_limit(sprite.order, batch_kind, max_order_and_kind)
+                        && sprite.tile.texture_id == texture_id
+                        && has_corner_smoothing(sprite.corner_smoothing) == smoothed
+                });
+
                 Some(PrimitiveBatch::PolychromeSprites {
                     texture_id,
-                    range: sprites_start..sprites_end,
+                    range,
                     smoothed,
                 })
             }
             PrimitiveKind::Surface => {
-                let surfaces_start = self.surfaces_start;
-                let mut surfaces_end = surfaces_start + 1;
-                self.surfaces_iter.next();
-                while self
-                    .surfaces_iter
-                    .next_if(|surface| {
-                        precedes_limit(surface.order, batch_kind, max_order_and_kind)
-                    })
-                    .is_some()
-                {
-                    surfaces_end += 1;
-                }
-                self.surfaces_start = surfaces_end;
-                Some(PrimitiveBatch::Surfaces(surfaces_start..surfaces_end))
+                let range = take_batch_range(&mut self.surfaces_iter, |surface| {
+                    precedes_limit(surface.order, batch_kind, max_order_and_kind)
+                });
+
+                Some(PrimitiveBatch::Surfaces(range))
             }
             PrimitiveKind::BackdropFilter => {
-                let backdrop_filters_start = self.backdrop_filters_start;
-                let mut backdrop_filters_end = backdrop_filters_start + 1;
-                self.backdrop_filters_iter.next();
-                while self
-                    .backdrop_filters_iter
-                    .next_if(|filter| precedes_limit(filter.order, batch_kind, max_order_and_kind))
-                    .is_some()
-                {
-                    backdrop_filters_end += 1;
-                }
-                self.backdrop_filters_start = backdrop_filters_end;
-                Some(PrimitiveBatch::BackdropFilters(
-                    backdrop_filters_start..backdrop_filters_end,
-                ))
+                let range = take_batch_range(&mut self.backdrop_filters_iter, |filter| {
+                    precedes_limit(filter.order, batch_kind, max_order_and_kind)
+                });
+
+                Some(PrimitiveBatch::BackdropFilters(range))
             }
             // Boundaries are emitted one at a time (never merged) so the renderer can switch
             // render targets at exactly the right point in the batch stream.
             PrimitiveKind::FilterBoundaryStart | PrimitiveKind::FilterBoundaryEnd => {
-                let index = self.filter_boundaries_start;
-                self.filter_boundaries_iter.next();
-                self.filter_boundaries_start = index + 1;
-                Some(PrimitiveBatch::FilterBoundary(index))
+                let (idx, _boundary) = self.filter_boundaries_iter.next().unwrap();
+
+                Some(PrimitiveBatch::FilterBoundary(idx))
             }
         }
     }
@@ -1295,7 +1292,9 @@ impl PathVertex<Pixels> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{AtlasTextureKind, DevicePixels, Point, ShaderBool, Size, SurfaceSource, TileId};
+    use crate::{
+        AtlasTextureKind, DevicePixels, Point, ShaderBool, Size, SurfaceSource, TileId, white,
+    };
 
     fn scaled(value: f32) -> ScaledPixels {
         ScaledPixels(value)
@@ -1391,10 +1390,27 @@ mod tests {
             scene.insert_primitive(sprite);
         }
 
+        for smoothing in [0.0, 0.0, 0.5, 1.0, 0.0] {
+            let member = scene
+                .register_merge_box(ScaledMergeBox {
+                    quad: Quad {
+                        background: white().into(),
+                        corner_smoothing: smoothing,
+                        ..quad()
+                    },
+                    raster_bounds: full_bounds().dilate(scaled(25.0)),
+                })
+                .unwrap();
+
+            scene.paint_merge_phase(member, MergePhase::Fill);
+            scene.paint_merge_phase(member, MergePhase::Border);
+        }
+
         let batch_signatures = batches(&mut scene)
             .into_iter()
             .map(|batch| match batch {
                 PrimitiveBatch::Quads { range, smoothed } => ("quad", None, range, smoothed),
+                PrimitiveBatch::Merge { range, smoothed } => ("merge", None, range, smoothed),
                 PrimitiveBatch::Shadows { range, smoothed } => ("shadow", None, range, smoothed),
                 PrimitiveBatch::PolychromeSprites {
                     texture_id,
@@ -1404,6 +1420,7 @@ mod tests {
                 other => panic!("unexpected batch: {other:?}"),
             })
             .collect::<Vec<_>>();
+
         assert_eq!(
             batch_signatures,
             vec![
@@ -1417,6 +1434,9 @@ mod tests {
                 ("polychrome", Some(0), 2..4, true),
                 ("polychrome", Some(1), 4..6, true),
                 ("polychrome", Some(1), 6..7, false),
+                ("merge", None, 0..4, false),
+                ("merge", None, 4..8, true),
+                ("merge", None, 8..10, false),
             ]
         );
     }

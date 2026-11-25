@@ -1,10 +1,18 @@
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
+#[cfg(test)]
+use gpui::{
+    Bounds, ContentMask, FilterBoundary, Quad, ScaledMergeBox, ScaledPixels, point, size,
+    test::{assert_interleaved_merge_fallback, assert_singleton_merge_matches_ordinary},
+    white,
+};
 use gpui::{DevicePixels, Scene, Size};
 
+#[cfg(test)]
+use crate::WgpuDeviceRequirements;
 use crate::{WgpuAtlas, WgpuContext};
 
-use super::{WgpuRenderer, WgpuSurfaceConfig};
+use super::{WgpuRenderer, WgpuSurfaceConfig, frame};
 
 struct OffscreenTarget {
     texture: wgpu::Texture,
@@ -152,8 +160,13 @@ pub struct WgpuHeadlessRenderer {
 impl WgpuHeadlessRenderer {
     pub fn new() -> anyhow::Result<Self> {
         let context = WgpuContext::new_headless(None)?;
+
+        Self::with_context(&context)
+    }
+
+    pub fn with_context(context: &WgpuContext) -> anyhow::Result<Self> {
         let renderer = WgpuRenderer::new_headless(
-            &context,
+            context,
             Size {
                 width: DevicePixels(1),
                 height: DevicePixels(1),
@@ -163,6 +176,85 @@ impl WgpuHeadlessRenderer {
             renderer,
             target: None,
         })
+    }
+
+    pub fn measure_gpu_time(
+        &mut self,
+        scene: &Scene,
+        size: Size<DevicePixels>,
+    ) -> anyhow::Result<Duration> {
+        self.ensure_target(size)?;
+        let resources = self.renderer.resources();
+        let device = &resources.device;
+        anyhow::ensure!(
+            device.features().contains(wgpu::Features::TIMESTAMP_QUERY),
+            "GPU timing requires TIMESTAMP_QUERY"
+        );
+        let requirements = scene.render_plan().requirements();
+        anyhow::ensure!(
+            !requirements.uses_path_target && !requirements.uses_offscreen_target,
+            "GPU timing requires a scene rendered in one pass"
+        );
+        let timestamps = device.create_query_set(&wgpu::QuerySetDescriptor {
+            label: Some("headless_frame_timestamps"),
+            ty: wgpu::QueryType::Timestamp,
+            count: 2,
+        });
+        let resolve = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("headless_timestamp_resolve"),
+            size: 16,
+            usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+
+        let target = self.target.as_ref().expect("target was just ensured");
+
+        let submission = frame::render_to_view(
+            &mut self.renderer,
+            scene,
+            &target.view,
+            None,
+            Some(&timestamps),
+        )
+        .ok_or_else(|| anyhow::anyhow!("failed to render timed frame"))?;
+
+        let resources = self.renderer.resources();
+        resources.device.poll(wgpu::PollType::Wait {
+            submission_index: Some(submission),
+            timeout: None,
+        })?;
+        let mut encoder =
+            resources
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("headless_timestamp_readback"),
+                });
+        encoder.resolve_query_set(&timestamps, 0..2, &resolve, 0);
+        resources.queue.submit([encoder.finish()]);
+
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        wgpu::util::DownloadBuffer::read_buffer(
+            &resources.device,
+            &resources.queue,
+            &resolve.slice(..),
+            move |result| {
+                let _send_result = sender.send(result);
+            },
+        );
+        resources.device.poll(wgpu::PollType::wait_indefinitely())?;
+        let mapped = receiver.recv()??;
+
+        let start = u64::from_ne_bytes(mapped[..8].try_into()?);
+        let end = u64::from_ne_bytes(mapped[8..].try_into()?);
+        let nanoseconds =
+            end.saturating_sub(start) as f64 * f64::from(resources.queue.get_timestamp_period());
+
+        anyhow::ensure!(
+            nanoseconds > 0.0,
+            "GPU returned an empty timestamp interval: {start} -> {end}"
+        );
+
+        Ok(Duration::from_secs_f64(nanoseconds * 1e-9))
     }
 
     fn ensure_target(&mut self, size: Size<DevicePixels>) -> anyhow::Result<()> {
@@ -190,9 +282,10 @@ impl WgpuHeadlessRenderer {
     ) -> anyhow::Result<()> {
         self.ensure_target(size)?;
         let target = self.target.as_ref().expect("target was just ensured");
-        let submission =
-            super::frame::render_to_view(&mut self.renderer, scene, &target.view, None)
-                .ok_or_else(|| anyhow::anyhow!("failed to render headless scene"))?;
+
+        let submission = frame::render_to_view(&mut self.renderer, scene, &target.view, None, None)
+            .ok_or_else(|| anyhow::anyhow!("failed to render headless scene"))?;
+
         self.renderer
             .resources()
             .device
@@ -232,5 +325,83 @@ impl gpui::PlatformHeadlessRenderer for WgpuHeadlessRenderer {
 
     fn sprite_atlas(&self) -> Arc<dyn gpui::PlatformAtlas> {
         self.renderer.sprite_atlas().clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interleaved_merge_fallback_matches_ordinary_decorations() {
+        assert_interleaved_merge_fallback(&mut WgpuHeadlessRenderer::new().unwrap());
+    }
+
+    #[test]
+    fn singleton_merge_fallback_matches_ordinary_decorations() {
+        let mut renderer = WgpuHeadlessRenderer::new().unwrap();
+        let origin = point(ScaledPixels(20.25), ScaledPixels(20.5));
+
+        assert_singleton_merge_matches_ordinary(&mut renderer, origin, |scene, quad| {
+            scene
+                .register_merge_box(ScaledMergeBox {
+                    quad,
+                    raster_bounds: quad.bounds.dilate(ScaledPixels(1.0)),
+                })
+                .unwrap()
+        });
+    }
+
+    #[test]
+    fn gpu_timing_uses_executed_queries_and_requires_the_device_feature() {
+        let mut scene = Scene::default();
+        let bounds = Bounds::new(
+            point(ScaledPixels(0.0), ScaledPixels(0.0)),
+            size(ScaledPixels(32.0), ScaledPixels(32.0)),
+        );
+        scene.insert_primitive(Quad {
+            bounds,
+            content_mask: ContentMask {
+                bounds,
+                ..Default::default()
+            },
+            background: white().into(),
+            ..Default::default()
+        });
+        scene.finish();
+        let target = size(DevicePixels(32), DevicePixels(32));
+        let mut renderer = WgpuHeadlessRenderer::new().unwrap();
+        assert!(renderer.measure_gpu_time(&scene, target).is_err());
+        let context = WgpuContext::new_headless(Some(&WgpuDeviceRequirements {
+            features: wgpu::Features::TIMESTAMP_QUERY,
+            ..Default::default()
+        }))
+        .unwrap();
+        let mut renderer = WgpuHeadlessRenderer::with_context(&context).unwrap();
+
+        for _sample in 0..3 {
+            let elapsed = renderer.measure_gpu_time(&scene, target).unwrap();
+            assert!(elapsed > Duration::ZERO && elapsed < Duration::from_secs(1));
+        }
+
+        let mut filtered = Scene::default();
+        let boundary = FilterBoundary {
+            order: 0,
+            bounds,
+            content_mask: scene.quads[0].content_mask,
+            corner_radii: Default::default(),
+            corner_smoothing: 0.0,
+            filters: Default::default(),
+            opacity: 0.5,
+            is_start: true,
+        };
+        filtered.insert_primitive(boundary.clone());
+        filtered.insert_primitive(scene.quads[0]);
+        filtered.insert_primitive(FilterBoundary {
+            is_start: false,
+            ..boundary
+        });
+        filtered.finish();
+        assert!(renderer.measure_gpu_time(&filtered, target).is_err());
     }
 }

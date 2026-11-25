@@ -14,7 +14,7 @@ path = "src/gpui_wgpu.rs"
 
 [features]
 default = []
-test-support = ["gpui/test-support", "dep:image"]
+test-support = ["gpui/test-support", "gpui_render/test-support", "dep:image"]
 custom-gpu = ["gpui/custom-gpu"]
 wgpu-surfaces = ["gpui/wgpu-surfaces"]
 
@@ -84,6 +84,11 @@ wayland-protocols = { version = "0.32.9", features = ["client"] }
 [[example]]
 name = "custom_gpu"
 required-features = ["custom-gpu"]
+
+[[bench]]
+name = "merge"
+harness = false
+required-features = ["test-support"]
 
 [[bench]]
 name = "renderer"

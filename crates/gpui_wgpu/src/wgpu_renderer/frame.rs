@@ -1,18 +1,19 @@
 use super::{
-    WgpuRenderer, begin_color_render_pass,
-    buffers::{InstanceTransport, InstanceUpload},
+    WgpuRenderer, begin_color_render_pass_with_timestamps,
+    buffers::{InstanceSlice, InstanceTransport, InstanceUpload},
     filters::{FILTER_UNIFORMS_PER_COMPOSITE, FrameUniformRequirements},
     path_types,
 };
 use gpui::{
-    FilterRenderTarget, MonochromeSprite, PolychromeSprite, PrimitiveBatch, Quad, RenderCommand,
-    Scene, ScenePlanRequirements, Shadow, SubpixelSprite, Underline,
+    FilterRenderTarget, MergePhase, MonochromeSprite, PolychromeSprite, PrimitiveBatch, Quad,
+    RenderCommand, Scene, ScenePlanRequirements, Shadow, SubpixelSprite, Underline,
 };
 use gpui_render::TargetStack;
 use gpui_render::blur::{FilterCompositeClip, FilterCompositeParameters};
 use gpui_render::shaders::{
     common::{FontRasterizationUniforms, GlobalUniforms, ShaderBool},
     interface as shader_interface,
+    merge::MergeCell,
 };
 
 pub(super) fn render_to_view(
@@ -20,6 +21,7 @@ pub(super) fn render_to_view(
     scene: &Scene,
     frame_view: &wgpu::TextureView,
     readback: Option<ReadbackCopy<'_>>,
+    timestamps: Option<&wgpu::QuerySet>,
 ) -> Option<wgpu::SubmissionIndex> {
     let Some(targets) = PreparedTargets::prepare(renderer, scene, frame_view) else {
         return None;
@@ -28,8 +30,13 @@ pub(super) fn render_to_view(
     // texture that reappears after an intervening primitive and recreate its platform view.
     renderer.retain_surface_cache(&scene.surfaces);
 
-    match FrameEncoder::new(renderer, scene, targets).encode(readback) {
-        Ok(command_buffer) => Some(renderer.resources().queue.submit([command_buffer])),
+    match FrameEncoder::new(renderer, scene, targets).encode(readback, timestamps) {
+        Ok((upload, command_buffer)) => Some(
+            renderer
+                .resources()
+                .queue
+                .submit(upload.into_iter().chain([command_buffer])),
+        ),
         Err(DrawError::ExternalSurface) => None,
         Err(DrawError::CapacityPlanningInvariant) => {
             log::error!("frame storage exceeded its precomputed capacity");
@@ -66,10 +73,25 @@ impl PreparedTargets {
         if !begin_frame(renderer) {
             return None;
         }
-        let requirements = {
-            let transport = renderer.resources().instances.transport();
-            FrameRequirements::for_scene(scene, transport)
+
+        let transport = renderer.resources().instances.transport();
+        let baseline = FrameRequirements::for_scene(scene, transport, 0);
+        let resources = renderer.resources_mut();
+
+        let overhead = baseline
+            .storage_bytes
+            .saturating_add(baseline.instance_batches.saturating_mul(256));
+
+        let maximum = resources.instances.maximum_size().saturating_sub(overhead);
+        resources.merge.prepare(scene, maximum as usize);
+        let merge_bytes = resources.merge.byte_len() as u64;
+
+        let requirements = if merge_bytes == 0 {
+            baseline
+        } else {
+            FrameRequirements::for_scene(scene, transport, merge_bytes)
         };
+
         let device = renderer.resources().device.clone();
         let resources = renderer.resources_mut();
         if !resources.instances.ensure_capacity(
@@ -241,10 +263,10 @@ pub(super) struct FrameRequirements {
 }
 
 impl FrameRequirements {
-    pub(super) fn for_scene(scene: &Scene, transport: InstanceTransport) -> Self {
+    pub(super) fn for_scene(scene: &Scene, transport: InstanceTransport, merge_bytes: u64) -> Self {
         let planned = scene.render_plan().requirements();
-        let mut storage_bytes = 0_u64;
-        let mut instance_batches = 0_u64;
+        let mut storage_bytes = merge_bytes;
+        let mut instance_batches = u64::from(merge_bytes > 0);
         let mut reserve = |element_size: usize, count: usize| {
             if count > 0 {
                 let stride = element_size as u64;
@@ -262,8 +284,15 @@ impl FrameRequirements {
                 PrimitiveBatch::Shadows { range, .. } => {
                     reserve(std::mem::size_of::<Shadow>(), range.len())
                 }
+
                 PrimitiveBatch::Quads { range, .. } => {
                     reserve(std::mem::size_of::<Quad>(), range.len())
+                }
+
+                PrimitiveBatch::Merge { range, .. } => {
+                    for _draw_idx in range.clone() {
+                        reserve(std::mem::size_of::<Quad>(), 1);
+                    }
                 }
                 PrimitiveBatch::Paths {
                     rasterization_vertex_count,
@@ -294,7 +323,11 @@ impl FrameRequirements {
                 | PrimitiveBatch::FilterBoundary(_) => {}
             }
         }
-        debug_assert_eq!(instance_batches as usize, planned.instance_batch_count);
+
+        debug_assert_eq!(
+            instance_batches as usize,
+            planned.instance_batch_count + usize::from(merge_bytes > 0)
+        );
 
         Self {
             storage_bytes,
@@ -348,8 +381,9 @@ impl<'a> FrameEncoder<'a> {
     fn encode(
         mut self,
         readback: Option<ReadbackCopy<'_>>,
-    ) -> Result<wgpu::CommandBuffer, DrawError> {
-        let result = self.encode_commands();
+        timestamps: Option<&wgpu::QuerySet>,
+    ) -> Result<(Option<wgpu::CommandBuffer>, wgpu::CommandBuffer), DrawError> {
+        let result = self.encode_commands(timestamps);
         if result.is_ok() {
             if let Some(offscreen) = &self.offscreen {
                 self.renderer
@@ -374,19 +408,42 @@ impl<'a> FrameEncoder<'a> {
                 );
             }
         }
-        self.instances.finish(&mut self.encoder);
+        // Data textures must be filled before any render pass samples them.
+        // Queue buffer writes already precede submission on the storage transport.
+        let upload =
+            if self.renderer.resources().instances.transport() == InstanceTransport::DataTexture {
+                let mut encoder = self.renderer.resources().device.create_command_encoder(
+                    &wgpu::CommandEncoderDescriptor {
+                        label: Some("scene_data_upload"),
+                    },
+                );
+                self.instances.finish(&mut encoder);
+
+                Some(encoder.finish())
+            } else {
+                self.instances.finish(&mut self.encoder);
+
+                None
+            };
+
         self.renderer.resources().finish_frame_uploads();
         let command_buffer = self.encoder.finish();
-        result.map(|()| command_buffer)
+
+        result.map(|()| (upload, command_buffer))
     }
 
-    fn encode_commands(&mut self) -> DrawResult {
+    fn encode_commands(&mut self, timestamps: Option<&wgpu::QuerySet>) -> DrawResult {
+        let merge_slice = self
+            .instances
+            .write(&self.renderer.resources().merge.cells)
+            .ok_or(DrawError::CapacityPlanningInvariant)?;
         let mut pass = begin_scene_render_pass(
             self.renderer,
             &mut self.encoder,
             "main_pass",
             self.targets.current(),
             wgpu::LoadOp::Clear(self.renderer.target.clear_color()),
+            timestamps,
         );
 
         for command in self.scene.render_commands() {
@@ -412,6 +469,7 @@ impl<'a> FrameEncoder<'a> {
                         "after_paths",
                         self.targets.current(),
                         wgpu::LoadOp::Load,
+                        None,
                     );
                     rasterized?;
                     self.renderer.draw_paths_from_intermediate(
@@ -451,6 +509,7 @@ impl<'a> FrameEncoder<'a> {
                         "after_backdrop_filter",
                         self.targets.current(),
                         wgpu::LoadOp::Load,
+                        None,
                     );
                 }
                 RenderCommand::Batch(PrimitiveBatch::FilterBoundary(_)) => {
@@ -461,6 +520,7 @@ impl<'a> FrameEncoder<'a> {
                     self.scene,
                     batch,
                     &mut self.instances,
+                    &merge_slice,
                     &mut pass,
                 )?,
                 RenderCommand::BeginFilter {
@@ -482,6 +542,7 @@ impl<'a> FrameEncoder<'a> {
                         "filter_group",
                         self.targets.current(),
                         wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        None,
                     );
                 }
                 RenderCommand::EndFilter {
@@ -512,6 +573,7 @@ impl<'a> FrameEncoder<'a> {
                         "after_content_filter",
                         self.targets.current(),
                         wgpu::LoadOp::Load,
+                        None,
                     );
                 }
                 RenderCommand::BeginFilter {
@@ -536,8 +598,15 @@ fn begin_scene_render_pass<'a>(
     label: &'a str,
     target: &'a wgpu::TextureView,
     load: wgpu::LoadOp<wgpu::Color>,
+    timestamps: Option<&'a wgpu::QuerySet>,
 ) -> wgpu::RenderPass<'a> {
-    let mut pass = begin_color_render_pass(encoder, label, target, load);
+    let timestamp_writes = timestamps.map(|queries| wgpu::RenderPassTimestampWrites {
+        query_set: queries,
+        beginning_of_pass_write_index: Some(0),
+        end_of_pass_write_index: Some(1),
+    });
+    let mut pass =
+        begin_color_render_pass_with_timestamps(encoder, label, target, load, timestamp_writes);
     pass.set_bind_group(
         shader_interface::GLOBAL_BIND_GROUP,
         &renderer.resources().globals_bind_group,
@@ -560,12 +629,40 @@ fn encode_inline_batch(
     scene: &Scene,
     batch: &PrimitiveBatch,
     instances: &mut InstanceUpload,
+    merge_slice: &InstanceSlice<MergeCell>,
     pass: &mut wgpu::RenderPass<'_>,
 ) -> DrawResult {
     match batch {
         PrimitiveBatch::Quads { range, smoothed } => {
             renderer.draw_quads(&scene.quads[range.clone()], *smoothed, instances, pass)
         }
+
+        PrimitiveBatch::Merge { range, smoothed } => {
+            let resources = renderer.resources();
+
+            for draw in &scene.merge_draws[range.clone()] {
+                if resources.merge.falls_back(draw.record_index) {
+                    renderer.draw_quads(&[draw.quad], *smoothed, instances, pass)?;
+
+                    continue;
+                }
+
+                let pipeline = match draw.phase {
+                    MergePhase::Fill => &resources.pipelines.merge_fill,
+                    MergePhase::Border => &resources.pipelines.merge_border,
+                };
+
+                let source_slice = instances
+                    .merge_source_slice(merge_slice, draw.record_index)
+                    .ok_or(DrawError::CapacityPlanningInvariant)?;
+                pass.set_pipeline(pipeline);
+                source_slice.set_data_bind_group(pass, resources.instances.bind_group());
+                pass.draw(0..pipeline.fixed_vertex_count(), source_slice.range());
+            }
+
+            Ok(())
+        }
+
         PrimitiveBatch::Shadows { range, smoothed } => {
             renderer.draw_shadows(&scene.shadows[range.clone()], *smoothed, instances, pass)
         }
@@ -604,5 +701,79 @@ fn encode_inline_batch(
         | PrimitiveBatch::FilterBoundary(_) => {
             unreachable!("pass-interrupting batches are handled by FrameEncoder")
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{FrameRequirements, InstanceTransport};
+    use gpui::{
+        Bounds, ContentMask, MergePhase, Quad, ScaledMergeBox, ScaledPixels, Scene, point, size,
+        white,
+    };
+    use std::mem::size_of;
+
+    #[test]
+    fn merge_batches_reserve_fallback_storage_for_each_transport() {
+        let bounds = Bounds::new(
+            point(ScaledPixels(30.0), ScaledPixels(30.0)),
+            size(ScaledPixels(40.0), ScaledPixels(40.0)),
+        );
+
+        let quad = Quad {
+            bounds,
+            content_mask: ContentMask {
+                bounds: bounds.dilate(ScaledPixels(30.0)),
+                ..Default::default()
+            },
+            background: white().into(),
+            ..Default::default()
+        };
+
+        let mut scene = Scene::default();
+        scene.insert_primitive(quad);
+
+        for corner_smoothing in [0.0, 0.6] {
+            let member = scene
+                .register_merge_box(ScaledMergeBox {
+                    quad: Quad {
+                        corner_smoothing,
+                        ..quad
+                    },
+                    raster_bounds: bounds.dilate(ScaledPixels(25.0)),
+                })
+                .unwrap();
+
+            scene.paint_merge_phase(member, MergePhase::Fill);
+            scene.paint_merge_phase(member, MergePhase::Border);
+        }
+
+        scene.finish();
+
+        for transport in [
+            InstanceTransport::StorageBuffer,
+            InstanceTransport::DataTexture,
+        ] {
+            let requirements = FrameRequirements::for_scene(&scene, transport, 0);
+            let quad_bytes = size_of::<Quad>() as u64;
+
+            let expected_bytes = match transport {
+                InstanceTransport::StorageBuffer => 5 * quad_bytes,
+                InstanceTransport::DataTexture => 4 * quad_bytes.next_multiple_of(16) + quad_bytes,
+            };
+
+            assert_eq!(requirements.storage_bytes, expected_bytes);
+            assert_eq!(requirements.instance_batches, 5);
+        }
+
+        scene.clear();
+        scene.insert_primitive(quad);
+        scene.finish();
+
+        let requirements =
+            FrameRequirements::for_scene(&scene, InstanceTransport::StorageBuffer, 0);
+
+        assert_eq!(requirements.storage_bytes, size_of::<Quad>() as u64);
+        assert_eq!(requirements.instance_batches, 1);
     }
 }

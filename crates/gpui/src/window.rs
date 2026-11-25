@@ -1,18 +1,20 @@
 use crate::{
     Action, AnyDrag, AnyElement, AnyImageCache, AnyTooltip, AnyView, App, AppContext, Arena, Asset,
     AsyncWindowContext, AtlasTile, AvailableSpace, BackdropFilter, Background, BorderStyle, Bounds,
-    BoxShadow, Capslock, Context, Corners, CursorHideMode, CursorStyle, Decorations, DevicePixels,
+    BoxShadow, CandidateOverlap, Capslock, Context, Corners, CursorHideMode, CursorStyle,
+    Decorations, DevicePixels,
     DispatchActionListener, DispatchNodeId, DispatchTree, DisplayId, Edges, Effect, Entity,
     EntityId, EventEmitter, FileDropEvent, Filter, FilterBoundary, FontId, Global, GlobalElementId,
     GlyphId, GlyphRenderMode, GpuSpecs, InputHandler, IntoElement, IsZero, KeyBinding, KeyContext,
-    KeyDownEvent, KeyEvent, Keystroke, KeystrokeEvent, LayoutId, Lerp, LineLayoutIndex, Modifiers,
-    ModifiersChangedEvent, MonochromeSprite, Motion, MouseButton, MouseEvent, MouseMoveEvent,
-    MouseUpEvent, PaintSurface, Path, Pixels, PlatformAtlas, PlatformDisplay, PlatformInput,
-    PlatformInputHandler, PlatformWindow, Point, PolychromeSprite, Priority, PromptButton,
-    PromptLevel, Quad, RasterizedGlyphFormat, Render, RenderGlyphParams, RenderImage,
-    RenderImageParams, RenderSvgParams, Replay, ResizeEdge, ResolvedDirection,
-    SMOOTH_SVG_SCALE_FACTOR, SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y, ScaledFilter, ScaledPixels,
-    Scene, Shadow, SharedString, Size, StrikethroughStyle, Style, SubpixelSprite, SubscriberSet,
+    KeyDownEvent, KeyEvent, Keystroke, KeystrokeEvent, LayoutId, Lerp, LineLayoutIndex,
+    MergeMemberId, MergePhase, MergeSourceOptions, Modifiers, ModifiersChangedEvent,
+    MonochromeSprite, Motion, MouseButton, MouseEvent, MouseMoveEvent, MouseUpEvent, PaintSurface,
+    Path, Pixels, PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler,
+    PlatformWindow, Point, PolychromeSprite, Priority, PromptButton, PromptLevel, Quad,
+    RasterizedGlyphFormat, Render, RenderGlyphParams, RenderImage, RenderImageParams,
+    RenderSvgParams, Replay, ResizeEdge, ResolvedDirection, SMOOTH_SVG_SCALE_FACTOR,
+    SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y, ScaledFilter, ScaledMergeBox, ScaledPixels, Scene,
+    Shadow, SharedString, Size, StrikethroughStyle, Style, SubpixelSprite, SubscriberSet,
     Subscription, SystemWindowTab, SystemWindowTabController, TabStopMap, TaffyLayoutEngine, Task,
     TextInputConfiguration, TextInputStateChange, TextRenderingMode, TextStyle,
     TextStyleRefinement, ThermalState, TransformationMatrix, Transition, TransitionState,
@@ -3745,6 +3747,7 @@ impl Window {
         let traversal_order = self.deferred_draw_traversal_order();
         let mut deferred_draws = mem::take(&mut self.next_frame.deferred_draws);
         for deferred_draw_ix in traversal_order {
+            self.next_frame.scene.advance_merge_overlay_epoch();
             let mut deferred_draw = &mut deferred_draws[deferred_draw_ix];
             self.element_id_stack
                 .clone_from(&deferred_draw.element_id_stack);
@@ -4686,6 +4689,61 @@ impl Window {
         }
     }
 
+    /// Registers a box at the current clip and compositing target during paint.
+    ///
+    /// The source builder receives the original layout bounds, scale factor, and a quad with
+    /// snapped bounds and fractional device-pixel border widths.
+    pub fn register_merge_box(
+        &mut self,
+        quad: PaintQuad,
+        prepare: impl FnOnce(Bounds<Pixels>, f32, Quad) -> (ScaledMergeBox, MergeSourceOptions),
+    ) -> Option<MergeMemberId> {
+        self.register_merge_box_with_overlap(quad, None, prepare)
+    }
+
+    pub(crate) fn register_merge_box_with_overlap(
+        &mut self,
+        quad: PaintQuad,
+        overlap: Option<CandidateOverlap>,
+        prepare: impl FnOnce(Bounds<Pixels>, f32, Quad) -> (ScaledMergeBox, MergeSourceOptions),
+    ) -> Option<MergeMemberId> {
+        self.invalidator.debug_assert_paint();
+
+        let bounds = quad.bounds;
+        let scale = self.scale_factor();
+        let widths = quad.border_widths.scale(scale);
+        let (source, options) = prepare(bounds, scale, self.quad_record(quad, widths));
+
+        self.next_frame
+            .scene
+            .register_merge_box_with_overlap(source, options, overlap)
+    }
+
+    /// Paints a phase of a box registered during the current frame's paint pass.
+    pub fn paint_merge_phase(&mut self, member: MergeMemberId, phase: MergePhase) {
+        self.invalidator.debug_assert_paint();
+        self.next_frame.scene.paint_merge_phase(member, phase);
+    }
+
+    fn quad_record(&self, quad: PaintQuad, border_widths: Edges<ScaledPixels>) -> Quad {
+        let snapped_bounds = self.snap_bounds(quad.bounds);
+
+        Quad {
+            order: 0,
+            bounds: snapped_bounds,
+            content_mask: self.snapped_content_mask(),
+            background: quad.background,
+            border_color: quad.border_color,
+            corner_radii: quad.corner_radii.scale(self.scale_factor()),
+            border_widths,
+            border_style: quad.border_style,
+            border_dashed_length: quad.border_dashed_length,
+            border_dashed_gap: quad.border_dashed_gap,
+            corner_smoothing: quad.corner_smoothing.clamp(0.0, 1.0),
+            padding: 0,
+        }
+    }
+
     /// Paint one or more quads into the scene for the next frame at the current stacking context.
     /// Quads are colored rectangular regions with an optional background, border, and corner radius.
     /// Use [`PaintQuad::new`] and its builder methods to construct the quad.
@@ -4699,22 +4757,8 @@ impl Window {
     pub fn paint_quad(&mut self, quad: PaintQuad) {
         self.invalidator.debug_assert_paint();
 
-        let snapped_bounds = self.snap_bounds(quad.bounds);
-        let snapped_border_widths = self.snap_border_widths(quad.border_widths);
-        let quad = Quad {
-            order: 0,
-            bounds: snapped_bounds,
-            content_mask: self.snapped_content_mask(),
-            background: quad.background,
-            border_color: quad.border_color,
-            corner_radii: quad.corner_radii.scale(self.scale_factor()),
-            border_widths: snapped_border_widths,
-            border_style: quad.border_style,
-            border_dashed_length: quad.border_dashed_length,
-            border_dashed_gap: quad.border_dashed_gap,
-            corner_smoothing: quad.corner_smoothing.clamp(0.0, 1.0),
-            padding: 0,
-        };
+        let border_widths = self.snap_border_widths(quad.border_widths);
+        let quad = self.quad_record(quad, border_widths);
 
         if !quad.background.is_transparent() {
             self.next_frame.scene.insert_primitive(quad);
