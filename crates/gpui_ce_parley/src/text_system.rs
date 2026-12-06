@@ -3,6 +3,7 @@ mod fonts;
 mod native_layout;
 mod paragraphs;
 mod shaping;
+mod whitespace;
 
 use crate::FontStore;
 use anyhow::{Context as _, Result};
@@ -13,7 +14,7 @@ use gpui::{
     InlineBoxRequest, InlineLayout, InlineLayoutRequest, InlineTextStyle, InlineVisualLine,
     LineLayout, Pixels, PlatformTextSystem, PositionedInlineBox, PreparedRasterStyle,
     RasterStyleRequest, RasterizedGlyph, RenderGlyphParams, ResolvedDirection, Size, TextAlign,
-    TextLayoutRequest, TextRenderingMode, TextRun,
+    TextLayoutRequest, TextRenderingMode, TextRun, WhiteSpace,
 };
 use parking_lot::{Mutex, RwLock};
 use parley::{FontContext, LayoutContext};
@@ -120,7 +121,7 @@ struct ParleyInlineLayoutParams<'a> {
     text_styles: &'a [InlineTextStyle],
     line_height: Pixels,
     base_font: &'a Font,
-    wrap: bool,
+    white_space: WhiteSpace,
     bidi_scopes: &'a [InlineBidiScope],
 }
 
@@ -421,7 +422,7 @@ impl PlatformTextSystem for ParleyTextSystem {
                     text_styles: request.text_styles,
                     line_height: request.line_height,
                     base_font: request.base_font,
-                    wrap: request.wrap,
+                    white_space: request.white_space,
                     bidi_scopes: request.bidi_scopes,
                 }),
             })

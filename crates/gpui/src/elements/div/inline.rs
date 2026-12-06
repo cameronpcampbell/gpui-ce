@@ -25,6 +25,7 @@ pub(crate) enum InlineContent {
         runs: Arc<[TextRun]>,
         font_size: Pixels,
         line_height: Pixels,
+        white_space: WhiteSpace,
     },
 
     Container {
@@ -47,6 +48,7 @@ pub(super) fn resolve_box_style(text_style: &TextStyle, window: &Window) -> Inli
         font: text_style.font(),
         font_size: text_style.font_size.to_pixels(rem_size),
         line_height: window.pixel_snap(line_height),
+        white_space: Some(text_style.white_space),
     }
 }
 
@@ -154,6 +156,7 @@ impl InlineDocument {
 struct InlineParagraphMeasurement {
     truncate_width: Option<Pixels>,
     options: TextLayoutOptions,
+    white_space: WhiteSpace,
     bidi_scopes: Vec<InlineBidiScope>,
     document: Rc<InlineDocument>,
     layout: Arc<InlineLayout>,
@@ -215,6 +218,7 @@ impl InlineParagraphCollector<'_> {
                 runs,
                 font_size,
                 line_height,
+                white_space,
             }) => {
                 self.frame_state.span_layout_ids.push(layout_id);
 
@@ -227,6 +231,7 @@ impl InlineParagraphCollector<'_> {
                     range: text_start..self.current_document.text.len(),
                     font_size: *font_size,
                     line_height: *line_height,
+                    white_space: Some(*white_space),
                 });
 
                 self.record_span_ranges(layout_id, text_start, box_start);
@@ -339,14 +344,13 @@ impl InlineParagraphCollector<'_> {
                     unicode_bidi,
                 );
 
-                let wrap = text_style.white_space == WhiteSpace::Normal;
-
                 let bidi_scopes = measured_document.bidi_scopes();
 
                 if let Some(measurement) =
                     measurement_cache.borrow().as_ref() as Option<&InlineParagraphMeasurement>
                     && measurement.truncate_width == truncation.width
                     && measurement.options == options
+                    && measurement.white_space == text_style.white_space
                     && measurement.bidi_scopes == bidi_scopes
                 {
                     return measurement.layout.size;
@@ -360,7 +364,7 @@ impl InlineParagraphCollector<'_> {
                     font_size: base_style.font_size,
                     line_height: base_style.line_height,
                     base_font: &base_style.font,
-                    wrap,
+                    white_space: text_style.white_space,
                     options,
                     bidi_scopes: &bidi_scopes,
                 };
@@ -375,6 +379,7 @@ impl InlineParagraphCollector<'_> {
                     .replace(InlineParagraphMeasurement {
                         truncate_width: truncation.width,
                         options,
+                        white_space: text_style.white_space,
                         bidi_scopes,
                         document,
                         layout,

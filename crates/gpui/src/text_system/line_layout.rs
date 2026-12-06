@@ -113,6 +113,11 @@ pub trait PlatformTextLayout: Send + Sync + std::fmt::Debug {
         None
     }
 
+    /// Returns a formatted line in logical order when the backend rewrites the source text.
+    fn displayed_line_text(&self, _line_idx: usize, _source: &str) -> Option<String> {
+        None
+    }
+
     /// The visual line owning this caret, including its affinity at a soft wrap.
     fn visual_line_index(&self, caret: CaretPosition) -> usize {
         self.caret_bounds(caret, px(1.))
@@ -1229,7 +1234,7 @@ struct InlineCacheKey {
     font_size: Pixels,
     line_height: Pixels,
     base_font: Font,
-    wrap: bool,
+    white_space: crate::WhiteSpace,
     options: TextLayoutOptions,
     bidi_scopes: Vec<InlineBidiScope>,
 }
@@ -1244,7 +1249,7 @@ impl From<InlineLayoutRequest<'_>> for InlineCacheKey {
             font_size: request.font_size,
             line_height: request.line_height,
             base_font: request.base_font.clone(),
-            wrap: request.wrap,
+            white_space: request.white_space,
             options: request.options,
             bidi_scopes: request.bidi_scopes.to_vec(),
         }
@@ -1261,7 +1266,7 @@ impl AsInlineCacheKeyRef for InlineCacheKey {
             font_size: self.font_size,
             line_height: self.line_height,
             base_font: &self.base_font,
-            wrap: self.wrap,
+            white_space: self.white_space,
             options: self.options,
             bidi_scopes: &self.bidi_scopes,
         }
