@@ -1,7 +1,7 @@
 use crate::elements::div::ScrollHandle;
 use crate::elements::text::{TruncationCandidate, measure_inline_text};
 use crate::{
-    App, AvailableSpace, Bounds, Display, InlineBidiScope, InlineBoxRequest,
+    App, AvailableSpace, Bounds, Display, InlineBidiScope, InlineBoxRequest, InlineBoxStyle,
     InlineLayout, InlineLayoutRequest, InlineTextStyle, LayoutId, Pixels, Point, Position,
     SharedString, Size, Style, TextLayout, TextLayoutOptions, TextLayoutTruncation, TextRun,
     TextStyle, UnicodeBidi, WhiteSpace, Window, WindowTextSystem, place_inline_layout, size,
@@ -29,10 +29,25 @@ pub(crate) enum InlineContent {
 
     Container {
         children: SmallVec<[LayoutId; 2]>,
+        box_style: InlineBoxStyle,
     },
 
     /// Content with its own interaction and text layout, such as InteractiveText.
     Atomic,
+}
+
+pub(super) fn resolve_box_style(text_style: &TextStyle, window: &Window) -> InlineBoxStyle {
+    let rem_size = window.rem_size();
+
+    let line_height = text_style
+        .line_height
+        .to_pixels(text_style.font_size, rem_size);
+
+    InlineBoxStyle {
+        font: text_style.font(),
+        font_size: text_style.font_size.to_pixels(rem_size),
+        line_height: window.pixel_snap(line_height),
+    }
 }
 
 struct InlineSpan {
@@ -180,7 +195,7 @@ struct InlineParagraphCollector<'a> {
 }
 
 impl InlineParagraphCollector<'_> {
-    fn collect_element(&mut self, layout_id: LayoutId) {
+    fn collect_element(&mut self, layout_id: LayoutId, parent_style: Option<&InlineBoxStyle>) {
         let Some((display, position)) = self.window.layout_display_and_position(layout_id) else {
             return;
         };
@@ -218,12 +233,15 @@ impl InlineParagraphCollector<'_> {
                 self.record_open_span_ranges(text_start, box_start);
             }
 
-            Some(InlineContent::Container { children }) if display == Display::Inline => {
+            Some(InlineContent::Container {
+                children,
+                box_style,
+            }) if display == Display::Inline => {
                 self.frame_state.span_layout_ids.push(layout_id);
                 self.open_span_layout_ids.push(layout_id);
 
                 for child in children {
-                    self.collect_element(*child);
+                    self.collect_element(*child, Some(box_style));
                 }
 
                 self.open_span_layout_ids.pop();
@@ -251,6 +269,7 @@ impl InlineParagraphCollector<'_> {
                     id: box_start as u64,
                     index: text_start,
                     size: bounds.size,
+                    parent_style: parent_style.cloned(),
                     vertical_align: self
                         .window
                         .layout_vertical_align(layout_id)
@@ -300,14 +319,7 @@ impl InlineParagraphCollector<'_> {
         let measurement = Rc::new(RefCell::new(None));
 
         let text_style = self.text_style.clone();
-        let font_size = text_style.font_size.to_pixels(self.window.rem_size());
-        let line_height = self.window.pixel_snap(
-            text_style
-                .line_height
-                .to_pixels(font_size.into(), self.window.rem_size()),
-        );
-
-        let base_font = text_style.font();
+        let base_style = resolve_box_style(&text_style, self.window);
 
         let measured_document = document.clone();
         let measurement_cache = measurement.clone();
@@ -345,9 +357,9 @@ impl InlineParagraphCollector<'_> {
                     runs: &measured_document.runs,
                     text_styles: &measured_document.text_styles,
                     boxes: &measured_document.boxes,
-                    font_size,
-                    line_height,
-                    base_font: &base_font,
+                    font_size: base_style.font_size,
+                    line_height: base_style.line_height,
+                    base_font: &base_style.font,
                     wrap,
                     options,
                     bidi_scopes: &bidi_scopes,
@@ -416,7 +428,7 @@ impl InlineDivFrameState {
         };
 
         for child in children {
-            paragraph_collector.collect_element(*child);
+            paragraph_collector.collect_element(*child, None);
         }
 
         paragraph_collector.finish_paragraph();

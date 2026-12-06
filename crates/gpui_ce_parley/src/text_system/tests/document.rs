@@ -1,4 +1,4 @@
-use super::inline_layout::inline_request;
+use super::inline_layout::{box_request, inline_request};
 use super::{
     assert_inline_geometry_is_contained, layout_line, layout_with_options, layout_wrapped,
     shaped_text_layout, test_system, text_run,
@@ -6,8 +6,8 @@ use super::{
 use crate::text_system::paragraphs::paragraph_ranges;
 use crate::text_system::{ParleyLayoutParams, ParleyTextSystem};
 use gpui::{
-    CaretAffinity, CaretPosition, CaretSelection, GlyphId, InlineBoxRequest, InlineLayoutRequest,
-    InlineTextStyle, LineLayout, Pixels, PlatformTextSystem, TextAlign, TextBoundary as Boundary,
+    CaretAffinity, CaretPosition, CaretSelection, GlyphId, InlineLayoutRequest, InlineTextStyle,
+    LineLayout, Pixels, PlatformTextSystem, TextAlign, TextBoundary as Boundary,
     TextDirection as Direction, TextLayoutOptions, TextLayoutRequest, TextRun, TextSelectionKind,
     UnderlineStyle, VerticalAlign, VisualDirection, font, hsla, point, px, size,
 };
@@ -469,15 +469,12 @@ fn paragraph_inline_layout_preserves_styles_empty_rows_and_boundary_boxes() {
         line_height: px(48.),
     }];
     let separator = text.find('\r').unwrap();
+    let box_size = size(px(10.), px(12.));
+
     let boxes = [0, separator, separator + 1, separator + 2, text.len()]
         .into_iter()
         .enumerate()
-        .map(|(idx, index)| InlineBoxRequest {
-            id: idx as u64,
-            index,
-            size: size(px(10.), px(12.)),
-            vertical_align: VerticalAlign::Baseline,
-        })
+        .map(|(idx, byte_idx)| box_request(idx as u64, byte_idx, box_size, VerticalAlign::Baseline))
         .collect::<Vec<_>>();
 
     for text_align in [TextAlign::Left, TextAlign::Center, TextAlign::Right] {
