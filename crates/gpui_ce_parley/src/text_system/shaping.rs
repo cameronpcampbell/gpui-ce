@@ -18,6 +18,7 @@ use gpui::{
     TextLayoutOptions, TextLayoutRequest, TextRun, UnicodeBidi, VerticalAlign as GpuiVerticalAlign,
     VisualLine, WhiteSpace, point, px, size,
 };
+use parley::layout::ContentWidths;
 use parley::setting::Tag;
 use parley::{
     Alignment, AlignmentOptions, BaseDirection, CHROMIUM_LINE_BREAK_OVERRIDE, FontContext,
@@ -68,6 +69,7 @@ pub(super) struct ShapedParagraph {
     text: Arc<str>,
     map: Option<SourceMap>,
     wrapped_spaces: Vec<Range<usize>>,
+    content_widths: ContentWidths,
 }
 
 pub(super) type ParagraphCache = BoundedCache<ParagraphCacheKey, Arc<ShapedParagraph>, 512>;
@@ -540,6 +542,7 @@ impl ParleyTextSystem {
             debug_assert_eq!(text, emitted);
         }
 
+        let content_widths = layout.calculate_content_widths();
         let text = if map.is_some() {
             emitted.into()
         } else {
@@ -551,6 +554,7 @@ impl ParleyTextSystem {
             text,
             map,
             wrapped_spaces,
+            content_widths,
         })
     }
 
@@ -705,6 +709,7 @@ impl ParleyTextSystem {
                     text: paragraph_text,
                     map: None,
                     wrapped_spaces: Vec::new(),
+                    content_widths: ContentWidths { min: 0., max: 0. },
                 }
             };
 
@@ -720,6 +725,7 @@ impl ParleyTextSystem {
         let mut layout = paragraph.layout.clone();
         let paragraph_text = paragraph.text.clone();
         let text = paragraph_text.as_ref();
+        let content_widths = paragraph.content_widths;
 
         let source_map = if let Some(map) = &paragraph.map {
             prepared.map.then(map)
@@ -968,6 +974,7 @@ impl ParleyTextSystem {
             inline_lines,
             inline_boxes: positioned_inline_boxes,
             size,
+            content_widths,
         };
 
         // Keep prepared run indices in the cache, independent of authored empty runs.
