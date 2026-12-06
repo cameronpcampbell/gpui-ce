@@ -1,10 +1,10 @@
 use crate::elements::div::ScrollHandle;
 use crate::elements::text::{TruncationCandidate, measure_inline_text};
 use crate::{
-    App, AvailableSpace, Bounds, Display, InlineBidiScope, InlineBoxRequest, InlineLayout,
-    InlineLayoutRequest, InlineTextMetrics, InlineTextStyle, LayoutId, Pixels, Point, Position,
-    SharedString, Size, Style, TextLayout, TextLayoutTruncation, TextRun, TextStyle, UnicodeBidi,
-    Window, WindowTextSystem, place_inline_layout, size,
+    App, AvailableSpace, Bounds, Display, InlineBidiScope, InlineBoxRequest,
+    InlineLayout, InlineLayoutRequest, InlineTextStyle, LayoutId, Pixels, Point, Position,
+    SharedString, Size, Style, TextLayout, TextLayoutOptions, TextLayoutTruncation, TextRun,
+    TextStyle, UnicodeBidi, WhiteSpace, Window, WindowTextSystem, place_inline_layout, size,
 };
 
 use collections::FxHashMap;
@@ -66,7 +66,7 @@ impl InlineDocument {
             .collect()
     }
 
-    fn layout(
+    fn measure(
         self: &Rc<Self>,
         request: InlineLayoutRequest<'_>,
         truncation: &TextLayoutTruncation,
@@ -138,7 +138,7 @@ impl InlineDocument {
 
 struct InlineParagraphMeasurement {
     truncate_width: Option<Pixels>,
-    options: crate::TextLayoutOptions,
+    options: TextLayoutOptions,
     bidi_scopes: Vec<InlineBidiScope>,
     document: Rc<InlineDocument>,
     layout: Arc<InlineLayout>,
@@ -264,8 +264,8 @@ impl InlineParagraphCollector<'_> {
     }
 
     fn record_open_span_ranges(&mut self, text_start: usize, box_start: usize) {
-        for index in 0..self.open_span_layout_ids.len() {
-            self.record_span_ranges(self.open_span_layout_ids[index], text_start, box_start);
+        for idx in 0..self.open_span_layout_ids.len() {
+            self.record_span_ranges(self.open_span_layout_ids[idx], text_start, box_start);
         }
     }
 
@@ -307,13 +307,7 @@ impl InlineParagraphCollector<'_> {
                 .to_pixels(font_size.into(), self.window.rem_size()),
         );
 
-        let font_id = self.window.text_system().resolve_font(&text_style.font());
-
-        let text_metrics = InlineTextMetrics {
-            ascent: self.window.text_system().ascent(font_id, font_size),
-            descent: self.window.text_system().descent(font_id, font_size),
-            x_height: self.window.text_system().x_height(font_id, font_size),
-        };
+        let base_font = text_style.font();
 
         let measured_document = document.clone();
         let measurement_cache = measurement.clone();
@@ -333,6 +327,8 @@ impl InlineParagraphCollector<'_> {
                     unicode_bidi,
                 );
 
+                let wrap = text_style.white_space == WhiteSpace::Normal;
+
                 let bidi_scopes = measured_document.bidi_scopes();
 
                 if let Some(measurement) =
@@ -351,14 +347,17 @@ impl InlineParagraphCollector<'_> {
                     boxes: &measured_document.boxes,
                     font_size,
                     line_height,
-                    text_metrics,
+                    base_font: &base_font,
+                    wrap,
                     options,
                     bidi_scopes: &bidi_scopes,
                 };
+
                 let (document, layout) =
-                    measured_document.layout(request, &truncation, window.text_system());
+                    measured_document.measure(request, &truncation, window.text_system());
 
                 let size = layout.size;
+
                 measurement_cache
                     .borrow_mut()
                     .replace(InlineParagraphMeasurement {
