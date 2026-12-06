@@ -6,7 +6,8 @@ use gpui::{
     WindowTextSystem, font, px,
 };
 use gpui_fonts::{IBM_PLEX, IBM_PLEX_SEMIBOLD, NOTO_SANS, SOURCE_SERIF};
-use std::{borrow::Cow, sync::Arc};
+use std::borrow::Cow;
+use std::sync::Arc;
 
 #[cfg(feature = "system-fonts")]
 #[test]

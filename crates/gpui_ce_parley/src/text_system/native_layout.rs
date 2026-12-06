@@ -5,12 +5,9 @@ use gpui::{
     TextMovement, TextSelectionKind, VisualDirection, point, px, size,
 };
 use parley::{Affinity, Cluster, Cursor, Layout, Line, PositionedLayoutItem, Selection};
-use std::{
-    collections::{HashMap, HashSet},
-    ops::Range,
-    sync::Arc,
-    sync::OnceLock,
-};
+use std::collections::{HashMap, HashSet};
+use std::ops::Range;
+use std::sync::{Arc, OnceLock};
 use unicode_segmentation::UnicodeSegmentation as _;
 
 #[derive(Clone, Debug)]
@@ -448,7 +445,8 @@ impl PlatformTextLayout for ParleyLayout {
 
         let cursor = self.cursor(caret);
         let geometry = cursor.geometry(&self.layout, 0.0);
-        let line_index = self.line_index_at_block(geometry.y0 as f32);
+        // The cursor's top edge can sit on the previous line's block range, so use its midpoint.
+        let line_index = self.line_index_at_block(((geometry.y0 + geometry.y1) / 2.) as f32);
 
         Some(Bounds::from_corners(
             point(px(geometry.x0 as f32), line_height * line_index),
@@ -480,16 +478,16 @@ impl PlatformTextLayout for ParleyLayout {
     ) -> Vec<Bounds<Pixels>> {
         let anchor = Cursor::from_byte_index(&self.layout, byte_range.start, Affinity::Downstream);
         let focus = Cursor::from_byte_index(&self.layout, byte_range.end, Affinity::Upstream);
-        Selection::new(anchor, focus)
-            .geometry(&self.layout)
-            .into_iter()
-            .map(|(geometry, line_index)| {
-                Bounds::from_corners(
-                    point(px(geometry.x0 as f32), line_height * line_index),
-                    point(px(geometry.x1 as f32), line_height * (line_index + 1)),
-                )
-            })
-            .collect()
+        let mut bounds = Vec::new();
+
+        Selection::new(anchor, focus).geometry_with(&self.layout, |geometry, line_index| {
+            bounds.push(Bounds::from_corners(
+                point(px(geometry.x0 as f32), line_height * line_index),
+                point(px(geometry.x1 as f32), line_height * (line_index + 1)),
+            ));
+        });
+
+        bounds
     }
 
     fn inline_geometry(&self, range: std::ops::Range<usize>) -> Option<Vec<InlineRangeGeometry>> {
@@ -616,7 +614,10 @@ impl PlatformTextLayout for ParleyLayout {
                 };
 
                 let geometry = cursor.geometry(&self.layout, 0.0);
-                let line_index = self.line_index_at_block(geometry.y0 as f32);
+
+                // The cursor's top edge can sit on the previous line's block range, so use its midpoint.
+                let line_index =
+                    self.line_index_at_block(((geometry.y0 + geometry.y1) / 2.) as f32);
                 let target_ix = line_index
                     .checked_add_signed(delta)
                     .filter(|&target_ix| self.layout.get(target_ix).is_some());
