@@ -1,4 +1,4 @@
-use super::{test_system, text_run};
+use super::{test_system, test_system_with_fonts, text_run};
 use crate::test_support::{
     CapturedParagraphs, OVERFLOW_CASES, OVERFLOW_TEXT, OverflowParagraph, ParagraphProbe,
     SCALE_FACTOR, first_group_color, logical_bounds, open_overflow_paragraph, quads,
@@ -11,7 +11,7 @@ use gpui::{
     StyledText, TestTextSystem, TextAlign, TextLayout, TextLayoutOptions, TextLayoutRequest,
     TruncateFrom, Window, WindowHandle, div, font, prelude::*, px, size,
 };
-use gpui_fonts::{IBM_PLEX, IBM_PLEX_SEMIBOLD, NOTO_SANS};
+use gpui_fonts::{IBM_PLEX, IBM_PLEX_SEMIBOLD, LILEX, NOTO_SANS};
 use std::{borrow::Cow, cell::Cell, cell::RefCell, rc::Rc, sync::Arc};
 use unicode_segmentation::UnicodeSegmentation as _;
 
@@ -1462,5 +1462,101 @@ impl Render for InlineTooltip {
         div()
             .size(px(20.))
             .debug_selector(|| "inline-tooltip".into())
+    }
+}
+
+const GUTTER_WIDTH: Pixels = px(40.);
+
+struct TokenRow {
+    direct: bool,
+    column_width: Pixels,
+}
+
+impl Render for TokenRow {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let row = div()
+            .flex()
+            .flex_row()
+            .w(GUTTER_WIDTH + self.column_width)
+            .font_family(LILEX.family)
+            .text_size(px(14.))
+            .line_height(px(20.))
+            .whitespace_normal()
+            .child(div().w(GUTTER_WIDTH).flex_shrink_0().child("535"));
+
+        let span = |selector: &'static str, text: &'static str| {
+            div()
+                .inline()
+                .debug_selector(move || selector.into())
+                .child(text)
+        };
+
+        let spans = [
+            span("prefix", "    let mut line = DocumentLine::new("),
+            span(
+                "argument",
+                "LineId::Hunk { side: hunk_side, line_index, hunk_index }",
+            ),
+            span("closing", ");").bg(first_group_color()),
+        ];
+
+        if self.direct {
+            row.children(spans)
+        } else {
+            row.child(div().block().flex_grow_1().children(spans))
+        }
+    }
+}
+
+#[test]
+fn inline_flex_run_wraps_like_a_block_beside_a_gutter() {
+    let mut cx = HeadlessAppContext::new(Arc::new(test_system_with_fonts(&[LILEX])));
+
+    let [flex_window, block_window] = [true, false].map(|direct| {
+        cx.open_window(size(px(900.), px(120.)), |window, cx| {
+            window.set_scale_factor(SCALE_FACTOR);
+
+            cx.new(|_| TokenRow {
+                direct,
+                column_width: px(480.),
+            })
+        })
+        .unwrap()
+    });
+
+    for (column_width, wraps) in [(px(480.), true), (px(820.), false)] {
+        let [direct, block] = [flex_window, block_window].map(|window| {
+            update_view(&mut cx, window, |view| view.column_width = column_width);
+
+            ["prefix", "argument", "closing"].map(|selector| {
+                cx.debug_bounds(window.into(), selector)
+                    .unwrap()
+                    .unwrap_or_else(|| panic!("missing token span {selector}"))
+            })
+        });
+
+        assert_eq!(direct, block, "column width {column_width:?}");
+
+        let [prefix, argument, closing] = direct;
+        assert_eq!(prefix.top(), argument.top());
+        assert_eq!(closing.bottom(), argument.bottom());
+        assert_eq!(
+            closing.top() > prefix.top(),
+            wraps,
+            "column width {column_width:?}"
+        );
+
+        assert!(prefix.left() >= GUTTER_WIDTH);
+        assert!(closing.right() <= GUTTER_WIDTH + column_width);
+
+        let [background] = quads(&mut cx, flex_window.into(), first_group_color())
+            .try_into()
+            .expect("one quad for the closing span");
+
+        assert_bounds_close(
+            background,
+            closing,
+            &format!("closing span background at column width {column_width:?}"),
+        );
     }
 }

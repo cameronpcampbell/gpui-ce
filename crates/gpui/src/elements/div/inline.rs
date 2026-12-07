@@ -37,6 +37,15 @@ pub(crate) enum InlineContent {
     Atomic,
 }
 
+/// Identifies children that can join a shared paragraph in a flex row.
+pub(super) fn is_in_flow_inline_container(window: &Window, layout_id: LayoutId) -> bool {
+    window.layout_display_and_position(layout_id) == Some((Display::Inline, Position::Relative))
+        && matches!(
+            window.inline_content(layout_id).as_deref(),
+            Some(InlineContent::Container { .. })
+        )
+}
+
 pub(super) fn resolve_box_style(text_style: &TextStyle, window: &Window) -> InlineBoxStyle {
     let rem_size = window.rem_size();
 
@@ -182,7 +191,7 @@ pub(super) struct InlineDivFrameState {
     paragraphs: Vec<InlineParagraph>,
     /// Text and inline containers whose bounds come from paragraph fragments.
     span_layout_ids: Vec<LayoutId>,
-    /// Anonymous paragraphs and separate children, including absolute children.
+    /// Anonymous paragraphs, anonymous flex items, and separate children.
     flow_child_layout_ids: Vec<LayoutId>,
 }
 
@@ -200,6 +209,47 @@ struct InlineParagraphCollector<'a> {
 }
 
 impl InlineParagraphCollector<'_> {
+    fn collect_flex_children(&mut self, mut children: &[LayoutId]) {
+        while let Some(run) = children
+            .chunk_by(|&left, &right| {
+                is_in_flow_inline_container(self.window, left)
+                    && is_in_flow_inline_container(self.window, right)
+            })
+            .next()
+        {
+            children = &children[run.len()..];
+
+            if let [child] = run {
+                self.frame_state.flow_child_layout_ids.push(*child);
+
+                continue;
+            }
+
+            let start = self.frame_state.flow_child_layout_ids.len();
+            self.collect_paragraphs(run);
+
+            let item = self.window.request_layout(
+                Style {
+                    display: Display::Block,
+                    flex_grow: 1.,
+                    ..Style::default()
+                },
+                self.frame_state.flow_child_layout_ids.drain(start..),
+                self.cx,
+            );
+
+            self.frame_state.flow_child_layout_ids.push(item);
+        }
+    }
+
+    fn collect_paragraphs(&mut self, children: &[LayoutId]) {
+        for &child in children {
+            self.collect_element(child, None);
+        }
+
+        self.finish_paragraph();
+    }
+
     fn collect_element(&mut self, layout_id: LayoutId, parent_style: Option<&InlineBoxStyle>) {
         let Some((display, position)) = self.window.layout_display_and_position(layout_id) else {
             return;
@@ -348,6 +398,9 @@ impl InlineParagraphCollector<'_> {
 
                 let bidi_scopes = measured_document.bidi_scopes();
 
+                // Taffy can measure the same paragraph under different constraints.
+                // Reuse the cached layout only when those inputs produce the same layout
+                // options, intrinsic sizing mode, and bidi scopes.
                 if let Some(measurement) =
                     measurement_cache.borrow().as_ref() as Option<&InlineParagraphMeasurement>
                     && measurement.truncate_width == truncation.width
@@ -439,11 +492,11 @@ impl InlineDivFrameState {
             cx,
         };
 
-        for child in children {
-            paragraph_collector.collect_element(*child, None);
+        if style.display.is_flex() {
+            paragraph_collector.collect_flex_children(children);
+        } else {
+            paragraph_collector.collect_paragraphs(children);
         }
-
-        paragraph_collector.finish_paragraph();
 
         let node_id = paragraph_collector.window.request_layout(
             style.clone(),
@@ -610,4 +663,69 @@ fn merge_fragments(regions: &mut Vec<Bounds<Pixels>>) {
     }
 
     *regions = merged;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ParentElement, Styled, TestAppContext, div, px};
+
+    #[gpui::test]
+    fn inline_flex_row_reverse_reorders_runs_around_an_atomic_item(cx: &mut TestAppContext) {
+        let window = cx.add_empty_window();
+        let atomic_size = size(px(24.), px(16.));
+        let prepainted = Rc::new(RefCell::new(Vec::new()));
+        let captured = prepainted.clone();
+
+        let (state, _) = window.draw(Point::default(), size(px(480.), px(80.)), move |_, _| {
+            let span = |text| div().inline().child(text);
+
+            div()
+                .inline_flex()
+                .flex_row_reverse()
+                .items_start()
+                .w(px(480.))
+                .children([
+                    span("first").child(div().size(px(12.))).child("after "),
+                    span("block"),
+                    div()
+                        .inline_flex()
+                        .w(atomic_size.width)
+                        .h(atomic_size.height)
+                        .flex_shrink_0(),
+                    span("second "),
+                    span("run"),
+                    span("absolute").absolute().left(px(7.)),
+                    span("singleton"),
+                ])
+                .on_children_prepainted(move |bounds, _, _| {
+                    *captured.borrow_mut() = bounds;
+                })
+        });
+
+        let texts: Vec<_> = state
+            .measured_inline_paragraphs()
+            .into_iter()
+            .map(|(text, _layout)| text)
+            .collect();
+
+        assert_eq!(texts, ["first", "after block", "second run"]);
+
+        let [first, after, atomic, second, last, absolute, single] = prepainted
+            .take()
+            .try_into()
+            .expect("all seven children prepainted");
+
+        assert!(first.left() >= atomic.right());
+        assert!(last.right() <= atomic.left());
+        assert!(single.right() <= second.left());
+        assert_eq!(atomic.size, atomic_size);
+        assert_eq!(absolute.left(), px(7.));
+
+        assert!(after.left() > first.left());
+        assert_eq!(after.bottom(), first.bottom());
+        assert!(after.top() > first.top());
+        assert!(last.left() >= second.right());
+        assert_eq!(last.top(), second.top());
+    }
 }
