@@ -108,6 +108,7 @@ mod source {
     pub enum DownsampleMode {
         Copy = 0,
         HalfResolution = 1,
+        ChromaticAberration = 2,
     }
 
     #[repr(C)]

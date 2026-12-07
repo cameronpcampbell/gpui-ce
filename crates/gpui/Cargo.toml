@@ -256,6 +256,10 @@ name = "blur"
 path = "examples/learn/blur.rs"
 
 [[example]]
+name = "chromatic_aberration"
+path = "examples/learn/chromatic_aberration.rs"
+
+[[example]]
 name = "corner_smoothing"
 path = "examples/learn/corner_smoothing.rs"
 

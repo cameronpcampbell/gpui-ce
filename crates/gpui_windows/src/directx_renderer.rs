@@ -8,10 +8,8 @@ use collections::FxHashMap;
 use gpui_render::{
     InstanceRange, TargetStack,
     artifacts::{Dx11DrawConstants, Dx11DrawConstantsBinding},
-    blur::{
-        BlurAxis, BlurKernel, BlurUniforms, FilterCompositeClip,
-        GAUSSIAN_CUTOFF_STANDARD_DEVIATIONS, downsampled_dimension,
-    },
+    blur::{BlurUniforms, FilterCompositeParameters, ScissorRectangle, downsampled_dimension},
+    filters::{FilterPipeline, FilterTexture, filter_passes},
     merge::MergeTable,
     path_types::{PathRasterizationVertex, PathSprite},
     shaders::{
@@ -26,7 +24,7 @@ use smallvec::SmallVec;
 use wgsl_rs::std::{vec2f, vec4f};
 use windows::{
     Win32::{
-        Foundation::{FreeLibrary, HMODULE, HWND},
+        Foundation::{FreeLibrary, HMODULE, HWND, RECT},
         Graphics::{
             Direct3D::*,
             Direct3D11::*,
@@ -165,6 +163,7 @@ struct ColorTarget {
 struct BlurResources {
     scene: ColorTarget,
     scratch: Option<[ColorTarget; 2]>,
+    filter_scratch: Vec<ColorTarget>,
     snapshot: Option<ColorTarget>,
     groups: Vec<ColorTarget>,
 }
@@ -191,6 +190,7 @@ struct DirectXRenderPipelines {
     smoothed_blur_composite_vertex: ID3D11VertexShader,
     smoothed_blur_composite_fragment: ID3D11PixelShader,
     blur_params_buffer: ID3D11Buffer,
+    filter_rasterizer: ID3D11RasterizerState,
     blur_blend_replace: ID3D11BlendState,
     blur_blend_composite: ID3D11BlendState,
 }
@@ -648,16 +648,11 @@ impl DirectXRenderer {
                             } else {
                                 current_srv.clone()
                             };
-                            self.dx_blur_and_composite(
+                            self.dx_filter_and_composite(
                                 &source,
                                 current_rtv,
-                                filter.bounds,
-                                filter.content_mask.bounds,
-                                filter.corner_radii,
-                                filter.corner_smoothing,
-                                filter.max_blur_radius(),
-                                filter.opacity,
-                                true,
+                                &filter.filters,
+                                FilterCompositeParameters::backdrop(filter),
                             )?;
                         }
                         Ok::<(), anyhow::Error>(())
@@ -696,16 +691,11 @@ impl DirectXRenderer {
                 } => {
                     let boundary = &scene.filter_boundaries[*boundary_index];
                     let ((_, source), (parent_rtv, _)) = targets.exit();
-                    let result = self.dx_blur_and_composite(
+                    let result = self.dx_filter_and_composite(
                         &source,
                         parent_rtv,
-                        boundary.bounds,
-                        boundary.content_mask.bounds,
-                        boundary.corner_radii,
-                        boundary.corner_smoothing,
-                        boundary.max_blur_radius(),
-                        boundary.opacity,
-                        false,
+                        &boundary.filters,
+                        FilterCompositeParameters::content(boundary),
                     );
                     self.active_render_target = parent_rtv.clone();
                     unsafe {
@@ -1248,6 +1238,7 @@ impl DirectXRenderer {
         topology: D3D_PRIMITIVE_TOPOLOGY,
         vertex_count: u32,
         clear: bool,
+        scissor: Option<ScissorRectangle>,
     ) -> Result<()> {
         let devices = self.devices.as_ref().context("devices missing")?;
         let ctx = &devices.device_context;
@@ -1255,7 +1246,19 @@ impl DirectXRenderer {
         let null_srv: [Option<ID3D11ShaderResourceView>; 1] = [None];
         let cbuffers = self.globals.cbuffers();
         let blur_params = [Some(self.pipelines.blur_params_buffer.clone())];
+        let previous_rasterizer = unsafe { ctx.RSGetState() }.ok();
+
         unsafe {
+            if let Some(scissor) = scissor {
+                ctx.RSSetState(&self.pipelines.filter_rasterizer);
+                ctx.RSSetScissorRects(Some(&[RECT {
+                    left: scissor.x as i32,
+                    top: scissor.y as i32,
+                    right: (scissor.x + scissor.width) as i32,
+                    bottom: (scissor.y + scissor.height) as i32,
+                }]));
+            }
+
             // Unbind any SRV at the blur slot; the target must not be bound as input.
             ctx.PSSetShaderResources(PRIMARY_TEXTURE_REGISTER, Some(&null_srv));
             if clear {
@@ -1282,139 +1285,89 @@ impl DirectXRenderer {
             ctx.DrawInstanced(vertex_count, 1, 0, 0);
             // Unbind the source so the target can be rebound as a render target next.
             ctx.PSSetShaderResources(PRIMARY_TEXTURE_REGISTER, Some(&null_srv));
+            ctx.RSSetState(previous_rasterizer.as_ref());
         }
         Ok(())
     }
 
-    /// Blur `source_srv` (full-resolution) using the half-res ping/pong textures and composite the
-    /// result into `target_rtv`, clipped to `bounds`/`corner_radii`/`content_mask` and modulated
-    /// by `opacity`. Shared by the backdrop and content-filter paths.
-    #[allow(clippy::too_many_arguments)]
-    fn dx_blur_and_composite(
+    /// Execute the shared filter plan and composite the result into the parent target.
+    fn dx_filter_and_composite(
         &self,
         source_srv: &Option<ID3D11ShaderResourceView>,
         target_rtv: &Option<ID3D11RenderTargetView>,
-        bounds: Bounds<ScaledPixels>,
-        content_mask: Bounds<ScaledPixels>,
-        corner_radii: Corners<ScaledPixels>,
-        corner_smoothing: f32,
-        blur_radius: f32,
-        opacity: f32,
-        // Backdrop clips to the rounded rect; content (`filter`) bleeds past its bounds.
-        clip_rounded: bool,
+        filters: &[gpui::ScaledFilter],
+        parameters: FilterCompositeParameters,
     ) -> Result<()> {
-        if clip_rounded && blur_radius <= 0.0 {
-            return Ok(());
-        }
-
-        let full_width = self.width;
-        let full_height = self.height;
-        let blur_size = [
-            downsampled_dimension(full_width) as f32,
-            downsampled_dimension(full_height) as f32,
-        ];
-        let clip = if clip_rounded {
-            FilterCompositeClip::RoundedBounds
-        } else {
-            FilterCompositeClip::ContentShape
-        };
-        let half_vp = D3D11_VIEWPORT {
-            TopLeftX: 0.0,
-            TopLeftY: 0.0,
-            Width: blur_size[0],
-            Height: blur_size[1],
-            MinDepth: 0.0,
-            MaxDepth: 1.0,
-        };
         let resources = self.resources.as_ref().context("resources missing")?;
+        let blur = resources
+            .blur
+            .as_ref()
+            .context("filter resources missing")?;
+        let scratch = |texture| match texture {
+            FilterTexture::BlurPing => &blur.scratch.as_ref().expect("blur scratch prepared")[0],
+            FilterTexture::BlurPong => &blur.scratch.as_ref().expect("blur scratch prepared")[1],
+            FilterTexture::Scratch(idx) => &blur.filter_scratch[idx],
+            FilterTexture::Source | FilterTexture::Destination => unreachable!("external target"),
+        };
 
-        let full_size = [full_width as f32, full_height as f32];
-        let (composite_source, source_size) =
-            if let Some(kernel) = BlurKernel::for_radius(blur_radius) {
-                let [ping, pong] = resources
-                    .blur
-                    .as_ref()
-                    .and_then(|blur| blur.scratch.as_ref())
-                    .context("blur resources were not prepared")?;
-                // Downsample source -> ping, then separable gaussian ping -> pong -> ping.
-                self.dx_blur_pass(
+        for pass in filter_passes(filters, parameters, [self.width, self.height]) {
+            let (vertex, fragment) = match pass.pipeline {
+                FilterPipeline::Sample => (
                     &self.pipelines.blur_downsample_vertex,
                     &self.pipelines.blur_downsample_fragment,
-                    &self.pipelines.blur_blend_replace,
-                    &ping.target,
-                    source_srv,
-                    BlurUniforms::downsample([full_width as f32, full_height as f32], blur_size),
-                    &half_vp,
-                    D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
-                    3,
-                    true,
-                )?;
-
-                for (axis, source, target) in [
-                    (BlurAxis::Horizontal, &ping.source, &pong.target),
-                    (BlurAxis::Vertical, &pong.source, &ping.target),
-                ] {
-                    self.dx_blur_pass(
-                        &self.pipelines.blur_vertex,
-                        &self.pipelines.blur_fragment,
-                        &self.pipelines.blur_blend_replace,
-                        target,
-                        source,
-                        BlurUniforms::gaussian(axis, blur_size, kernel),
-                        &half_vp,
-                        D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
-                        3,
-                        true,
-                    )?;
+                ),
+                FilterPipeline::Blur => {
+                    (&self.pipelines.blur_vertex, &self.pipelines.blur_fragment)
                 }
-
-                (&ping.source, blur_size)
-            } else {
-                (source_srv, full_size)
+                FilterPipeline::Composite => (
+                    &self.pipelines.blur_composite_vertex,
+                    &self.pipelines.blur_composite_fragment,
+                ),
+                FilterPipeline::SmoothedComposite => (
+                    &self.pipelines.smoothed_blur_composite_vertex,
+                    &self.pipelines.smoothed_blur_composite_fragment,
+                ),
             };
+            let source = if pass.source == FilterTexture::Source {
+                source_srv
+            } else {
+                &scratch(pass.source).source
+            };
+            let target = if pass.target == FilterTexture::Destination {
+                target_rtv
+            } else {
+                &scratch(pass.target).target
+            };
+            let composite = pass.pipeline.is_composite();
+            let blend = if composite {
+                &self.pipelines.blur_blend_composite
+            } else {
+                &self.pipelines.blur_blend_replace
+            };
+            let viewport = D3D11_VIEWPORT {
+                Width: pass.target_size[0] as f32,
+                Height: pass.target_size[1] as f32,
+                ..resources.viewport
+            };
+            self.dx_blur_pass(
+                vertex,
+                fragment,
+                blend,
+                target,
+                source,
+                pass.uniforms,
+                &viewport,
+                if composite {
+                    D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP
+                } else {
+                    D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST
+                },
+                if composite { 4 } else { 3 },
+                !composite,
+                Some(pass.scissor),
+            )?;
+        }
 
-        // Content blur bleeds ~3·radius past the box; composite over a dilated rect.
-        let composite_bounds = if clip_rounded {
-            bounds
-        } else {
-            bounds.dilate(ScaledPixels(
-                GAUSSIAN_CUTOFF_STANDARD_DEVIATIONS * blur_radius,
-            ))
-        };
-        let composite_uniforms = BlurUniforms::composite(
-            composite_bounds,
-            content_mask,
-            corner_radii,
-            corner_smoothing,
-            opacity,
-            clip,
-            source_size,
-            full_size,
-        );
-        let (composite_vertex, composite_fragment) = if composite_uniforms.corner_smoothing > 0.0 {
-            (
-                &self.pipelines.smoothed_blur_composite_vertex,
-                &self.pipelines.smoothed_blur_composite_fragment,
-            )
-        } else {
-            (
-                &self.pipelines.blur_composite_vertex,
-                &self.pipelines.blur_composite_fragment,
-            )
-        };
-        // Composite the blurred result into the target (preserving its contents).
-        self.dx_blur_pass(
-            composite_vertex,
-            composite_fragment,
-            &self.pipelines.blur_blend_composite,
-            target_rtv,
-            composite_source,
-            composite_uniforms,
-            &resources.viewport,
-            D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP,
-            4,
-            false,
-        )?;
         Ok(())
     }
 
@@ -1429,13 +1382,7 @@ impl DirectXRenderer {
             .and_then(|blur| blur.snapshot.as_ref())
             .context("backdrop snapshot missing")?;
         let target = &snapshot.target;
-        let bounds = Bounds::new(
-            point(ScaledPixels(0.0), ScaledPixels(0.0)),
-            size(
-                ScaledPixels(self.width as f32),
-                ScaledPixels(self.height as f32),
-            ),
-        );
+        let parameters = FilterCompositeParameters::snapshot(self.width as f32, self.height as f32);
         let ctx = &self
             .devices
             .as_ref()
@@ -1449,17 +1396,7 @@ impl DirectXRenderer {
         }
 
         for source in sources {
-            self.dx_blur_and_composite(
-                source,
-                target,
-                bounds,
-                bounds,
-                Corners::default(),
-                0.0,
-                0.0,
-                1.0,
-                false,
-            )?;
+            self.dx_filter_and_composite(source, target, &[], parameters)?;
         }
 
         Ok(snapshot.source.clone())
@@ -1487,6 +1424,7 @@ impl DirectXRenderer {
             D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
             3,
             true,
+            None,
         )
     }
 
@@ -1561,7 +1499,8 @@ impl DirectXResources {
 
         let (render_target, render_target_view, viewport) =
             create_resources(devices, &swap_chain, width, height)?;
-        set_rasterizer_state(&devices.device, &devices.device_context)?;
+        let rasterizer = create_rasterizer_state(&devices.device, false)?;
+        unsafe { devices.device_context.RSSetState(&rasterizer) };
         Ok(Self {
             swap_chain,
             render_target: Some(render_target),
@@ -1604,6 +1543,7 @@ impl DirectXResources {
             self.blur = Some(BlurResources {
                 scene: create_color_target(device, width, height)?,
                 scratch: None,
+                filter_scratch: Vec::new(),
                 snapshot: None,
                 groups: Vec::with_capacity(requirements.isolated_target_count),
             });
@@ -1628,6 +1568,11 @@ impl DirectXResources {
             && blur.snapshot.is_none()
         {
             blur.snapshot = Some(create_color_target(device, width, height)?);
+        }
+
+        while blur.filter_scratch.len() < requirements.filter_scratch_target_count {
+            blur.filter_scratch
+                .push(create_color_target(device, width, height)?);
         }
 
         while blur.groups.len() < requirements.isolated_target_count {
@@ -1750,6 +1695,7 @@ impl DirectXRenderPipelines {
             create_fragment_shader(device, smoothed_blur_composite.fragment)?;
         let blur_params_buffer =
             create_constant_buffer(device, std::mem::size_of::<BlurUniforms>())?;
+        let filter_rasterizer = create_rasterizer_state(device, true)?;
         let blur_blend_replace = create_blend_state_no_blend(device)?;
         // Premultiplied (One / InvSrcAlpha) — the composite outputs a premultiplied blurred sample;
         // straight-alpha blending would darken the faded edges.
@@ -1783,6 +1729,7 @@ impl DirectXRenderPipelines {
             smoothed_blur_composite_vertex,
             smoothed_blur_composite_fragment,
             blur_params_buffer,
+            filter_rasterizer,
             blur_blend_replace,
             blur_blend_composite,
         })
@@ -2327,7 +2274,7 @@ fn set_viewport(device_context: &ID3D11DeviceContext, width: f32, height: f32) -
 }
 
 #[inline]
-fn set_rasterizer_state(device: &ID3D11Device, device_context: &ID3D11DeviceContext) -> Result<()> {
+fn create_rasterizer_state(device: &ID3D11Device, scissor: bool) -> Result<ID3D11RasterizerState> {
     let desc = D3D11_RASTERIZER_DESC {
         FillMode: D3D11_FILL_SOLID,
         CullMode: D3D11_CULL_NONE,
@@ -2336,17 +2283,14 @@ fn set_rasterizer_state(device: &ID3D11Device, device_context: &ID3D11DeviceCont
         DepthBiasClamp: 0.0,
         SlopeScaledDepthBias: 0.0,
         DepthClipEnable: true.into(),
-        ScissorEnable: false.into(),
+        ScissorEnable: scissor.into(),
         MultisampleEnable: true.into(),
         AntialiasedLineEnable: false.into(),
     };
-    let rasterizer_state = unsafe {
-        let mut state = None;
-        device.CreateRasterizerState(&desc, Some(&mut state))?;
-        state.unwrap()
-    };
-    unsafe { device_context.RSSetState(&rasterizer_state) };
-    Ok(())
+    let mut state = None;
+    unsafe { device.CreateRasterizerState(&desc, Some(&mut state))? };
+
+    state.context("rasterizer state missing")
 }
 
 // https://learn.microsoft.com/en-us/windows/win32/api/d3d11/ns-d3d11-d3d11_blend_desc

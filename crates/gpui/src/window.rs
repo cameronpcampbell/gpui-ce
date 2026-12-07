@@ -4572,13 +4572,13 @@ impl Window {
     }
 
     /// Paint a backdrop filter into the scene for the next frame at the current z-index. The
-    /// renderer blurs the content already painted behind `bounds` and composites the result
+    /// renderer filters the content already painted behind `bounds` and composites the result
     /// into the rounded rectangle described by `bounds` and `corner_radii` — the CSS
     /// `backdrop-filter` effect (frosted glass). Typically the element then paints a translucent
     /// background quad on top so its color tints the blurred backdrop.
     /// `corner_smoothing` ranges from circular corners at `0.0` to maximum smoothing at `1.0`.
     ///
-    /// Does nothing when `filters` produce no visible blur.
+    /// Does nothing when every filter is an identity.
     ///
     /// This method should only be called as part of the paint phase of element drawing.
     pub fn paint_backdrop_filter(
@@ -4612,12 +4612,12 @@ impl Window {
     }
 
     /// Isolate the painting performed by `f` into a content-filter group: the renderer renders
-    /// everything `f` paints into an offscreen target, blurs it as a single layer, and
+    /// everything `f` paints into an offscreen target, filters it as a single layer, and
     /// composites the result back into the rounded rectangle described by `bounds` and
     /// `corner_radii` — the CSS `filter` effect (e.g. blurring an element and its children).
     /// `corner_smoothing` ranges from circular corners at `0.0` to maximum smoothing at `1.0`.
     ///
-    /// When `filters` produce no visible blur this simply runs `f` with no offscreen
+    /// When every filter is an identity, this simply runs `f` with no offscreen
     /// indirection.
     ///
     /// This method should only be called as part of the paint phase of element drawing.

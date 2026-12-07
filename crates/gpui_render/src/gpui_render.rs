@@ -2,6 +2,7 @@
 
 pub mod artifacts;
 pub mod blur;
+pub mod filters;
 mod instances;
 pub mod merge;
 pub mod path_types;

@@ -69,6 +69,8 @@ pub(super) struct WgpuResources {
     pub(super) blur_ping_view: Option<wgpu::TextureView>,
     pub(super) blur_pong_texture: Option<wgpu::Texture>,
     pub(super) blur_pong_view: Option<wgpu::TextureView>,
+    pub(super) filter_scratch_textures: Vec<wgpu::Texture>,
+    pub(super) filter_scratch_views: Vec<wgpu::TextureView>,
     pub(super) filter_group_textures: Vec<wgpu::Texture>,
     pub(super) filter_group_views: Vec<wgpu::TextureView>,
 }
@@ -205,6 +207,8 @@ impl WgpuResources {
             blur_ping_view: None,
             blur_pong_texture: None,
             blur_pong_view: None,
+            filter_scratch_textures: Vec::new(),
+            filter_scratch_views: Vec::new(),
             filter_group_textures: Vec::new(),
             filter_group_views: Vec::new(),
         };
@@ -226,6 +230,8 @@ impl WgpuResources {
         self.blur_ping_view = None;
         self.blur_pong_texture = None;
         self.blur_pong_view = None;
+        self.filter_scratch_textures.clear();
+        self.filter_scratch_views.clear();
         self.filter_group_textures.clear();
         self.filter_group_views.clear();
     }
@@ -314,6 +320,12 @@ impl WgpuRenderer {
             let (texture, view) = sampled_render_texture(&resources.device, format, width, height);
             resources.backdrop_snapshot_texture = Some(texture);
             resources.backdrop_snapshot_view = Some(view);
+        }
+
+        while resources.filter_scratch_views.len() < requirements.filter_scratch_target_count {
+            let (texture, view) = sampled_render_texture(&resources.device, format, width, height);
+            resources.filter_scratch_textures.push(texture);
+            resources.filter_scratch_views.push(view);
         }
 
         while resources.filter_group_views.len() < requirements.isolated_target_count {

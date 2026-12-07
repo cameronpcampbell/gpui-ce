@@ -5,17 +5,15 @@ use core_graphics::geometry::CGSize;
 #[cfg(test)]
 use gpui::test::assert_interleaved_merge_fallback;
 use gpui::{
-    AtlasTextureId, Bounds, Corners, DevicePixels, FilterRenderTarget, MAX_FILTER_GROUP_DEPTH,
-    MergePhase, MonochromeSprite, PaintSurface, Path, PolychromeSprite, PrimitiveBatch, Quad,
-    RenderCommand, ScaledPixels, Scene, Shadow, Size, SurfaceSource, Underline, size,
+    AtlasTextureId, DevicePixels, FilterRenderTarget, MAX_FILTER_GROUP_DEPTH, MergePhase,
+    MonochromeSprite, PaintSurface, Path, PolychromeSprite, PrimitiveBatch, Quad, RenderCommand,
+    ScaledFilter, ScaledPixels, Scene, Shadow, Size, SurfaceSource, Underline, size,
 };
 use gpui_render::{
     TargetStack,
     artifacts::{NATIVE_SHADERS, NativeShader},
-    blur::{
-        BlurAxis, BlurKernel, BlurUniforms, GAUSSIAN_CUTOFF_STANDARD_DEVIATIONS, ScissorRectangle,
-        downsampled_dimension,
-    },
+    blur::{BlurUniforms, FilterCompositeParameters, ScissorRectangle, downsampled_dimension},
+    filters::{FilterPipeline, FilterTexture, filter_passes},
     merge::MergeTable,
     path_types::{self, PathRasterizationVertex},
     shaders::{
@@ -277,6 +275,7 @@ pub struct MetalRenderer {
     backdrop_snapshot_texture: Option<metal::Texture>,
     blur_ping_texture: Option<metal::Texture>,
     blur_pong_texture: Option<metal::Texture>,
+    filter_scratch_textures: Vec<metal::Texture>,
     /// Full-resolution offscreen targets a content-filter (`filter`) group renders into before
     /// being filtered and composited back. Targets are pooled by active nesting depth.
     group_textures: Vec<metal::Texture>,
@@ -492,6 +491,7 @@ impl MetalRenderer {
             backdrop_snapshot_texture: None,
             blur_ping_texture: None,
             blur_pong_texture: None,
+            filter_scratch_textures: Vec::new(),
             group_textures: Vec::new(),
             intermediate_texture_size: None,
             path_sample_count: PATH_SAMPLE_COUNT,
@@ -539,6 +539,7 @@ impl MetalRenderer {
         self.backdrop_snapshot_texture = None;
         self.blur_ping_texture = None;
         self.blur_pong_texture = None;
+        self.filter_scratch_textures.clear();
         self.group_textures.clear();
         self.intermediate_texture_size = (size.width.0 > 0 && size.height.0 > 0).then_some(size);
     }
@@ -610,6 +611,11 @@ impl MetalRenderer {
         if requirements.backdrop_filter_count > 0 && requirements.isolated_target_count > 0 {
             self.backdrop_snapshot_texture
                 .get_or_insert_with(|| make_color_texture(full_w, full_h));
+        }
+
+        while self.filter_scratch_textures.len() < requirements.filter_scratch_target_count {
+            self.filter_scratch_textures
+                .push(make_color_texture(full_w, full_h));
         }
 
         while self.group_textures.len() < requirements.isolated_target_count {
@@ -1070,43 +1076,34 @@ impl MetalRenderer {
                 ),
                 RenderCommand::Batch(PrimitiveBatch::BackdropFilters(range)) => {
                     command_encoder.end_encoding();
-                    if let (Some(ping), Some(pong)) =
-                        (blur_ping_owned.as_deref(), blur_pong_owned.as_deref())
-                    {
-                        for filter in &scene.backdrop_filters[range.clone()] {
-                            let source = if targets.inherits_backdrop() {
-                                let snapshot = backdrop_snapshot_owned
-                                    .as_deref()
-                                    .expect("backdrop snapshot was prepared");
-                                self.metal_snapshot_backdrop(
-                                    command_buffer,
-                                    &scene_uniforms,
-                                    targets.backdrop_layers().copied(),
-                                    snapshot,
-                                    viewport_size,
-                                );
-
-                                snapshot
-                            } else {
-                                *targets.current()
-                            };
-                            self.metal_blur_and_composite(
+                    for filter in &scene.backdrop_filters[range.clone()] {
+                        let source = if targets.inherits_backdrop() {
+                            let snapshot = backdrop_snapshot_owned
+                                .as_deref()
+                                .expect("backdrop snapshot was prepared");
+                            self.metal_snapshot_backdrop(
                                 command_buffer,
                                 &scene_uniforms,
-                                source,
-                                targets.current(),
-                                Some(ping),
-                                Some(pong),
+                                targets.backdrop_layers().copied(),
+                                snapshot,
                                 viewport_size,
-                                filter.bounds,
-                                filter.content_mask.bounds,
-                                filter.corner_radii,
-                                filter.corner_smoothing,
-                                filter.max_blur_radius(),
-                                filter.opacity,
-                                true,
                             );
-                        }
+
+                            snapshot
+                        } else {
+                            *targets.current()
+                        };
+                        self.metal_filter_and_composite(
+                            command_buffer,
+                            &scene_uniforms,
+                            source,
+                            targets.current(),
+                            blur_ping_owned.as_deref(),
+                            blur_pong_owned.as_deref(),
+                            viewport_size,
+                            &filter.filters,
+                            FilterCompositeParameters::backdrop(filter),
+                        );
                     }
                     command_encoder = new_command_encoder_for_texture(
                         command_buffer,
@@ -1147,7 +1144,7 @@ impl MetalRenderer {
                     let boundary = &scene.filter_boundaries[*boundary_index];
                     let (filtered, parent) = targets.exit();
                     command_encoder.end_encoding();
-                    self.metal_blur_and_composite(
+                    self.metal_filter_and_composite(
                         command_buffer,
                         &scene_uniforms,
                         filtered,
@@ -1155,13 +1152,8 @@ impl MetalRenderer {
                         blur_ping_owned.as_deref(),
                         blur_pong_owned.as_deref(),
                         viewport_size,
-                        boundary.bounds,
-                        boundary.content_mask.bounds,
-                        boundary.corner_radii,
-                        boundary.corner_smoothing,
-                        boundary.max_blur_radius(),
-                        boundary.opacity,
-                        false,
+                        &boundary.filters,
+                        FilterCompositeParameters::content(boundary),
                     );
                     command_encoder = new_command_encoder_for_texture(
                         command_buffer,
@@ -1295,12 +1287,9 @@ impl MetalRenderer {
         encoder.end_encoding();
     }
 
-    /// Blur `source` (full-resolution) using the half-res ping/pong textures and composite the
-    /// result into `target`, clipped to `bounds`/`corner_radii`/`content_mask` and modulated by
-    /// `opacity`. Shared by the backdrop and content-filter paths, mirroring the wgpu
-    /// backend's pass structure via the shared `gpui_render::blur` contracts.
+    /// Execute the shared filter plan and composite the result into the parent target.
     #[allow(clippy::too_many_arguments)]
-    fn metal_blur_and_composite(
+    fn metal_filter_and_composite(
         &self,
         command_buffer: &metal::CommandBufferRef,
         scene_uniforms: &SceneUniforms,
@@ -1309,131 +1298,50 @@ impl MetalRenderer {
         ping: Option<&metal::TextureRef>,
         pong: Option<&metal::TextureRef>,
         viewport_size: Size<DevicePixels>,
-        bounds: Bounds<ScaledPixels>,
-        content_mask: Bounds<ScaledPixels>,
-        corner_radii: Corners<ScaledPixels>,
-        corner_smoothing: f32,
-        blur_radius: f32,
-        opacity: f32,
-        // Backdrop clips to the rounded rect; content (`filter`) bleeds past its bounds.
-        clip_rounded: bool,
+        filters: &[ScaledFilter],
+        parameters: FilterCompositeParameters,
     ) {
-        if clip_rounded && blur_radius <= 0.0 {
-            return;
-        }
-
-        let full_width = i32::from(viewport_size.width).max(0) as u32;
-        let full_height = i32::from(viewport_size.height).max(0) as u32;
-        let blur_size = [
-            downsampled_dimension(full_width) as f32,
-            downsampled_dimension(full_height) as f32,
+        let texture = |texture| match texture {
+            FilterTexture::Source => source,
+            FilterTexture::Destination => target,
+            FilterTexture::BlurPing => ping.expect("blur scratch prepared"),
+            FilterTexture::BlurPong => pong.expect("blur scratch prepared"),
+            FilterTexture::Scratch(idx) => self.filter_scratch_textures[idx].as_ref(),
+        };
+        let full_size = [
+            viewport_size.width.0.max(0) as u32,
+            viewport_size.height.0.max(0) as u32,
         ];
-        let blur_viewport_size = Size {
-            width: DevicePixels(blur_size[0] as i32),
-            height: DevicePixels(blur_size[1] as i32),
-        };
-        let dilation = GAUSSIAN_CUTOFF_STANDARD_DEVIATIONS * blur_radius;
-        let scissor =
-            ScissorRectangle::for_blurred_bounds(bounds, dilation, full_width, full_height);
-        if scissor.is_empty() {
-            return;
-        }
-        let clip = if clip_rounded {
-            gpui_render::blur::FilterCompositeClip::RoundedBounds
-        } else {
-            gpui_render::blur::FilterCompositeClip::ContentShape
-        };
 
-        let full_size = [full_width as f32, full_height as f32];
-        let (composite_source, source_size) =
-            if let Some(kernel) = BlurKernel::for_radius(blur_radius) {
-                let (Some(ping), Some(pong)) = (ping, pong) else {
-                    return;
-                };
-                // Downsample source -> ping, then separable gaussian ping -> pong -> ping.
-                self.run_metal_blur_pass(
-                    command_buffer,
-                    &self.blur_downsample_pipeline_state,
-                    ping,
-                    source,
-                    blur_viewport_size,
-                    scene_uniforms,
-                    BlurUniforms::downsample([full_width as f32, full_height as f32], blur_size),
-                    scissor,
-                    metal::MTLPrimitiveType::Triangle,
-                    3,
-                    false,
-                );
-
-                for (axis, source, target) in [
-                    (BlurAxis::Horizontal, ping, pong),
-                    (BlurAxis::Vertical, pong, ping),
-                ] {
-                    self.run_metal_blur_pass(
-                        command_buffer,
-                        &self.blur_pipeline_state,
-                        target,
-                        source,
-                        blur_viewport_size,
-                        scene_uniforms,
-                        BlurUniforms::gaussian(axis, blur_size, kernel),
-                        scissor,
-                        metal::MTLPrimitiveType::Triangle,
-                        3,
-                        false,
-                    );
-                }
-
-                (ping, blur_size)
-            } else {
-                (source, full_size)
+        for pass in filter_passes(filters, parameters, full_size) {
+            let pipeline = match pass.pipeline {
+                FilterPipeline::Sample => &self.blur_downsample_pipeline_state,
+                FilterPipeline::Blur => &self.blur_pipeline_state,
+                FilterPipeline::Composite => &self.blur_composite_pipeline_state,
+                FilterPipeline::SmoothedComposite => &self.smoothed_blur_composite_pipeline_state,
             };
-
-        // Composite the blurred result into the target (preserving its contents).
-        let composite_bounds = if clip_rounded {
-            bounds
-        } else {
-            bounds.dilate(ScaledPixels(dilation))
-        };
-        let composite_uniforms = BlurUniforms::composite(
-            composite_bounds,
-            content_mask,
-            corner_radii,
-            corner_smoothing,
-            opacity,
-            clip,
-            source_size,
-            full_size,
-        );
-        let encoder = new_command_encoder_for_texture(
-            command_buffer,
-            target,
-            viewport_size,
-            |color_attachment| {
-                color_attachment.set_load_action(metal::MTLLoadAction::Load);
-            },
-        );
-        let pipeline = if composite_uniforms.corner_smoothing > 0.0 {
-            &self.smoothed_blur_composite_pipeline_state
-        } else {
-            &self.blur_composite_pipeline_state
-        };
-        encoder.set_render_pipeline_state(pipeline);
-        bind_scene_uniforms(encoder, scene_uniforms);
-        encoder.set_vertex_bytes(
-            DATA_SLOT,
-            mem::size_of::<BlurUniforms>() as u64,
-            &composite_uniforms as *const BlurUniforms as *const _,
-        );
-        encoder.set_fragment_bytes(
-            DATA_SLOT,
-            mem::size_of::<BlurUniforms>() as u64,
-            &composite_uniforms as *const BlurUniforms as *const _,
-        );
-        encoder.set_fragment_texture(PRIMARY_TEXTURE_SLOT, Some(composite_source));
-        encoder.set_fragment_sampler_state(SAMPLER_SLOT, Some(&self.sampler));
-        encoder.draw_primitives(metal::MTLPrimitiveType::TriangleStrip, 0, 4);
-        encoder.end_encoding();
+            let composite = pass.pipeline.is_composite();
+            self.run_metal_blur_pass(
+                command_buffer,
+                pipeline,
+                texture(pass.target),
+                texture(pass.source),
+                size(
+                    DevicePixels(pass.target_size[0] as i32),
+                    DevicePixels(pass.target_size[1] as i32),
+                ),
+                scene_uniforms,
+                pass.uniforms,
+                pass.scissor,
+                if composite {
+                    metal::MTLPrimitiveType::TriangleStrip
+                } else {
+                    metal::MTLPrimitiveType::Triangle
+                },
+                if composite { 4 } else { 3 },
+                composite,
+            );
+        }
     }
 
     fn metal_snapshot_backdrop<'a>(
@@ -1454,16 +1362,13 @@ impl MetalRenderer {
             },
         );
         encoder.end_encoding();
-        let bounds = Bounds::new(
-            gpui::point(ScaledPixels(0.0), ScaledPixels(0.0)),
-            size(
-                ScaledPixels(viewport_size.width.0 as f32),
-                ScaledPixels(viewport_size.height.0 as f32),
-            ),
+        let parameters = FilterCompositeParameters::snapshot(
+            viewport_size.width.0 as f32,
+            viewport_size.height.0 as f32,
         );
 
         for source in sources {
-            self.metal_blur_and_composite(
+            self.metal_filter_and_composite(
                 command_buffer,
                 scene_uniforms,
                 source,
@@ -1471,13 +1376,8 @@ impl MetalRenderer {
                 None,
                 None,
                 viewport_size,
-                bounds,
-                bounds,
-                Corners::default(),
-                0.0,
-                0.0,
-                1.0,
-                false,
+                &[],
+                parameters,
             );
         }
     }
@@ -2231,10 +2131,11 @@ impl gpui::PlatformHeadlessRenderer for MetalHeadlessRenderer {
 mod tests {
     use super::*;
     use gpui::{
-        AtlasKey, BackdropFilter, BorderStyle, ContentMask, Edges, ImageId, MergeMemberId, Path,
-        PlatformAtlas, PlatformHeadlessRenderer, RenderImageParams, RenderSvgParams, ScaledFilter,
-        TransformationMatrix, checkerboard, hsla, linear_color_stop, linear_gradient,
-        pattern_slash, px, solid_background, test::interleaved_merge_scene_with, white,
+        AtlasKey, BackdropFilter, BorderStyle, Bounds, ContentMask, Corners, Edges, ImageId,
+        MergeMemberId, Path, PlatformAtlas, PlatformHeadlessRenderer, RenderImageParams,
+        RenderSvgParams, ScaledFilter, TransformationMatrix, checkerboard, hsla, linear_color_stop,
+        linear_gradient, pattern_slash, px, solid_background, test::interleaved_merge_scene_with,
+        white,
     };
     use std::borrow::Cow;
 

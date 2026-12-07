@@ -5,7 +5,7 @@ pub use crate::shaders::{
         Corners as ShaderCorners, DownsampleMode,
     },
 };
-use gpui::{Bounds, Corners, ScaledPixels};
+use gpui::{BackdropFilter, Bounds, Corners, FilterBoundary, ScaledPixels, point, size};
 use wgsl_rs::std::vec2f;
 
 pub const DOWNSAMPLE_FACTOR: u32 = 2;
@@ -36,9 +36,51 @@ pub struct FilterCompositeParameters {
     pub content_mask: Bounds<ScaledPixels>,
     pub corner_radii: Corners<ScaledPixels>,
     pub corner_smoothing: f32,
-    pub blur_radius: f32,
     pub opacity: f32,
     pub clip: FilterCompositeClip,
+}
+
+impl FilterCompositeParameters {
+    /// Clip filtered backdrop pixels to the element's rounded bounds.
+    pub fn backdrop(filter: &BackdropFilter) -> Self {
+        Self {
+            bounds: filter.bounds,
+            content_mask: filter.content_mask.bounds,
+            corner_radii: filter.corner_radii,
+            corner_smoothing: filter.corner_smoothing,
+            opacity: filter.opacity,
+            clip: FilterCompositeClip::RoundedBounds,
+        }
+    }
+
+    /// Composite an isolated content group with the scene's content mask.
+    pub fn content(boundary: &FilterBoundary) -> Self {
+        Self {
+            bounds: boundary.bounds,
+            content_mask: boundary.content_mask.bounds,
+            corner_radii: boundary.corner_radii,
+            corner_smoothing: boundary.corner_smoothing,
+            opacity: boundary.opacity,
+            clip: FilterCompositeClip::ContentShape,
+        }
+    }
+
+    /// Composite a full-size texture into a backdrop snapshot.
+    pub fn snapshot(width: f32, height: f32) -> Self {
+        let bounds = Bounds::new(
+            point(ScaledPixels(0.0), ScaledPixels(0.0)),
+            size(ScaledPixels(width), ScaledPixels(height)),
+        );
+
+        Self {
+            bounds,
+            content_mask: bounds,
+            corner_radii: Corners::default(),
+            corner_smoothing: 0.0,
+            opacity: 1.0,
+            clip: FilterCompositeClip::ContentShape,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -134,62 +176,53 @@ pub struct ScissorRectangle {
 }
 
 impl ScissorRectangle {
+    /// A full-resolution scissor covering the padded bounds, clamped to the target.
+    pub fn for_bounds(
+        bounds: Bounds<ScaledPixels>,
+        dilation: f32,
+        full_width: u32,
+        full_height: u32,
+    ) -> Self {
+        let axis = |origin: f32, length: f32, limit: u32| {
+            let start = (origin - dilation).floor().max(0.0).min(limit as f32) as u32;
+            let end = (origin + length + dilation)
+                .ceil()
+                .max(0.0)
+                .min(limit as f32) as u32;
+
+            (start, end.saturating_sub(start))
+        };
+
+        let (x, width) = axis(bounds.origin.x.0, bounds.size.width.0, full_width);
+        let (y, height) = axis(bounds.origin.y.0, bounds.size.height.0, full_height);
+
+        Self {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
     pub fn for_blurred_bounds(
         bounds: Bounds<ScaledPixels>,
         dilation: f32,
         full_width: u32,
         full_height: u32,
     ) -> Self {
-        let downsampled_width = full_width.div_ceil(DOWNSAMPLE_FACTOR).max(1);
-        let downsampled_height = full_height.div_ceil(DOWNSAMPLE_FACTOR).max(1);
-        let minimum_x = downsampled_coordinate(
-            bounds.origin.x.0 - dilation,
-            downsampled_width,
-            EdgeRounding::OutwardMinimum,
-        );
-        let minimum_y = downsampled_coordinate(
-            bounds.origin.y.0 - dilation,
-            downsampled_height,
-            EdgeRounding::OutwardMinimum,
-        );
-        let maximum_x = downsampled_coordinate(
-            bounds.origin.x.0 + bounds.size.width.0 + dilation,
-            downsampled_width,
-            EdgeRounding::OutwardMaximum,
+        let factor = DOWNSAMPLE_FACTOR as f32;
+
+        Self::for_bounds(
+            bounds.map(|coordinate| ScaledPixels(coordinate.0 / factor)),
+            dilation / factor,
+            downsampled_dimension(full_width),
+            downsampled_dimension(full_height),
         )
-        .max(minimum_x);
-        let maximum_y = downsampled_coordinate(
-            bounds.origin.y.0 + bounds.size.height.0 + dilation,
-            downsampled_height,
-            EdgeRounding::OutwardMaximum,
-        )
-        .max(minimum_y);
-        Self {
-            x: minimum_x,
-            y: minimum_y,
-            width: maximum_x - minimum_x,
-            height: maximum_y - minimum_y,
-        }
     }
 
     pub fn is_empty(self) -> bool {
         self.width == 0 || self.height == 0
     }
-}
-
-#[derive(Clone, Copy)]
-enum EdgeRounding {
-    OutwardMinimum,
-    OutwardMaximum,
-}
-
-fn downsampled_coordinate(value: f32, maximum: u32, rounding: EdgeRounding) -> u32 {
-    let downsampled = value / DOWNSAMPLE_FACTOR as f32;
-    let rounded = match rounding {
-        EdgeRounding::OutwardMinimum => downsampled.floor(),
-        EdgeRounding::OutwardMaximum => downsampled.ceil(),
-    };
-    (rounded.max(0.0) as u32).min(maximum)
 }
 
 fn with_texture_sizes(

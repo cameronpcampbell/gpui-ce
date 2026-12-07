@@ -177,8 +177,20 @@ pub mod blur {
                 (destination + 0.5) / get!(BLUR_LOCALS).target_size,
                 (get!(BLUR_LOCALS).source_size - 0.5) / get!(BLUR_LOCALS).source_size,
             );
+
             return texture_sample_level(BLUR_TEXTURE, BLUR_SAMPLER, source_coordinates, 0.0);
         }
+
+        if get!(BLUR_LOCALS).downsample_mode == DownsampleMode::ChromaticAberration {
+            let offset = get!(BLUR_LOCALS).direction;
+            let red = sample_blur_texture(input.texture_coordinates - offset);
+            let green = sample_blur_texture(input.texture_coordinates);
+            let blue = sample_blur_texture(input.texture_coordinates + offset);
+            let alpha = max(red.w, max(green.w, blue.w));
+
+            return vec4f(red.x, green.y, blue.z, alpha);
+        }
+
         texture_sample_level(BLUR_TEXTURE, BLUR_SAMPLER, input.texture_coordinates, 0.0)
     }
 
