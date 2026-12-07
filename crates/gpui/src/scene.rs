@@ -870,9 +870,7 @@ pub struct BackdropFilter {
     /// The filter chain applied to the backdrop, in scene (device-pixel) space. Identity filters
     /// are dropped at paint time, so a `BackdropFilter` is only emitted when this is non-empty.
     ///
-    /// Inline capacity is 4: a `SmallVec<[ScaledFilter; 4]>` is the same size as capacity 1 here
-    /// (the heap repr already occupies that space), so chains up to 4 filters avoid allocating
-    /// at no extra struct size.
+    /// Chains of up to four filters are stored inline.
     pub filters: SmallVec<[ScaledFilter; 4]>,
     /// Element opacity captured at paint time, multiplied into the composited result.
     pub opacity: f32,
@@ -905,7 +903,7 @@ pub struct FilterBoundary {
     pub corner_smoothing: f32,
     /// The filter chain applied to the isolated group, in scene (device-pixel) space. Identity
     /// filters are dropped at paint time. An empty chain represents an opacity-only group.
-    /// Inline capacity 4 (same struct size as 1 here — see [`BackdropFilter::filters`]).
+    /// Chains of up to four filters are stored inline.
     pub filters: SmallVec<[ScaledFilter; 4]>,
     /// Opacity applied once when compositing the completed group into its parent.
     pub opacity: f32,
@@ -927,6 +925,7 @@ impl FilterBoundary {
 fn max_blur_radius(filters: &[ScaledFilter]) -> f32 {
     filters.iter().fold(0.0, |radius, filter| match filter {
         ScaledFilter::Blur(filter_radius) => radius.max(filter_radius.0),
+        ScaledFilter::ChromaticAberration(_) => radius,
     })
 }
 

@@ -393,9 +393,10 @@ mod tests {
     #[test]
     fn large_filter_scenes_reserve_unique_uniform_slots() {
         let mut scene = Scene::default();
-        scene
-            .backdrop_filters
-            .resize_with(100, BackdropFilter::default);
+        scene.backdrop_filters.resize_with(100, || BackdropFilter {
+            filters: smallvec![gpui::ScaledFilter::Blur(ScaledPixels(2.0))],
+            ..Default::default()
+        });
         scene.finish();
 
         assert_eq!(
@@ -800,18 +801,17 @@ mod tests {
     }
 
     #[cfg(all(feature = "test-support", not(target_family = "wasm")))]
-    fn test_group(
-        scene: &mut Scene,
+    fn test_boundary(
         bounds: Bounds<ScaledPixels>,
+        mask: Bounds<ScaledPixels>,
         opacity: f32,
         filters: SmallVec<[gpui::ScaledFilter; 4]>,
-        paint: impl FnOnce(&mut Scene),
-    ) {
-        let boundary = gpui::FilterBoundary {
+    ) -> gpui::FilterBoundary {
+        gpui::FilterBoundary {
             order: 0,
             bounds,
             content_mask: gpui::ContentMask {
-                bounds,
+                bounds: mask,
                 ..Default::default()
             },
             corner_radii: gpui::Corners::default(),
@@ -819,7 +819,18 @@ mod tests {
             filters,
             opacity,
             is_start: true,
-        };
+        }
+    }
+
+    #[cfg(all(feature = "test-support", not(target_family = "wasm")))]
+    fn test_group(
+        scene: &mut Scene,
+        bounds: Bounds<ScaledPixels>,
+        opacity: f32,
+        filters: SmallVec<[gpui::ScaledFilter; 4]>,
+        paint: impl FnOnce(&mut Scene),
+    ) {
+        let boundary = test_boundary(bounds, bounds, opacity, filters);
         scene.insert_primitive(boundary.clone());
         paint(scene);
         scene.insert_primitive(gpui::FilterBoundary {
@@ -1049,6 +1060,237 @@ mod tests {
                             actual[channel_idx]
                         );
                     }
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    #[cfg(all(feature = "test-support", not(target_family = "wasm")))]
+    fn chromatic_content_scene(
+        filters: SmallVec<[gpui::ScaledFilter; 4]>,
+        opacity: f32,
+        intrinsic_alpha: f32,
+    ) -> Scene {
+        let full = test_bounds(0.0, 0.0, 32.0, 24.0);
+        let bounds = test_bounds(8.0, 8.0, 8.0, 8.0);
+        let boundary = test_boundary(bounds, full, opacity, filters);
+        let mut scene = Scene::default();
+        scene.insert_primitive(test_quad(full, full, gpui::hsla(1.0 / 3.0, 1.0, 0.5, 1.0)));
+        scene.insert_primitive(boundary.clone());
+        scene.insert_primitive(test_quad(bounds, full, white().opacity(intrinsic_alpha)));
+        scene.insert_primitive(gpui::FilterBoundary {
+            is_start: false,
+            ..boundary
+        });
+        scene.finish();
+
+        scene
+    }
+
+    #[cfg(all(feature = "test-support", not(target_family = "wasm")))]
+    #[test]
+    fn chromatic_aberration_preserves_channels_transparency_and_fractional_offsets()
+    -> anyhow::Result<()> {
+        let target = gpui::size(DevicePixels(32), DevicePixels(24));
+
+        for (renderer_idx, renderer) in test_renderers()?.iter_mut().enumerate() {
+            for (offset, opacity, intrinsic_alpha, samples) in [
+                (
+                    (2.0, 0.0),
+                    1.0,
+                    1.0,
+                    &[
+                        (6, 12, [0, 0, 255, 255]),
+                        (16, 12, [255, 0, 0, 255]),
+                        (11, 12, [255, 255, 255, 255]),
+                        (20, 12, [0, 255, 0, 255]),
+                    ][..],
+                ),
+                (
+                    (-2.0, 0.0),
+                    1.0,
+                    1.0,
+                    &[(6, 12, [255, 0, 0, 255]), (16, 12, [0, 0, 255, 255])],
+                ),
+                (
+                    (0.0, 2.0),
+                    1.0,
+                    1.0,
+                    &[(12, 6, [0, 0, 255, 255]), (12, 16, [255, 0, 0, 255])],
+                ),
+                (
+                    (0.5, 0.0),
+                    1.0,
+                    1.0,
+                    &[(7, 12, [0, 128, 128, 255]), (16, 12, [128, 128, 0, 255])],
+                ),
+                (
+                    (2.0, 0.0),
+                    0.5,
+                    0.5,
+                    &[(6, 12, [0, 191, 64, 255]), (16, 12, [64, 191, 0, 255])],
+                ),
+                (
+                    (0.0, 0.0),
+                    1.0,
+                    1.0,
+                    &[
+                        (7, 12, [0, 255, 0, 255]),
+                        (8, 12, [255, 255, 255, 255]),
+                        (16, 12, [0, 255, 0, 255]),
+                    ],
+                ),
+            ] {
+                let filters = smallvec![gpui::ScaledFilter::ChromaticAberration(gpui::point(
+                    ScaledPixels(offset.0),
+                    ScaledPixels(offset.1)
+                ))];
+                let scene = chromatic_content_scene(filters, opacity, intrinsic_alpha);
+                let image = renderer.render_scene_to_image(&scene, target)?;
+
+                for &(x, y, expected) in samples {
+                    let actual = image.get_pixel(x, y).0;
+                    assert!(
+                        actual
+                            .iter()
+                            .zip(expected)
+                            .all(|(actual, expected)| actual.abs_diff(expected) <= 2),
+                        "renderer {renderer_idx}, offset {offset:?}, opacity {opacity}, intrinsic alpha {intrinsic_alpha}, ({x}, {y}): {actual:?}, expected {expected:?}"
+                    );
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    #[cfg(all(feature = "test-support", not(target_family = "wasm")))]
+    #[test]
+    fn chromatic_aberration_chains_match_nested_groups_and_reuse_scratch() -> anyhow::Result<()> {
+        let full = test_bounds(0.0, 0.0, 32.0, 24.0);
+        let shape = test_bounds(8.0, 8.0, 8.0, 8.0);
+        let target = gpui::size(DevicePixels(32), DevicePixels(24));
+        let chromatic = gpui::ScaledFilter::ChromaticAberration(gpui::point(
+            ScaledPixels(1.5),
+            ScaledPixels(-0.5),
+        ));
+        let blur = gpui::ScaledFilter::Blur(ScaledPixels(2.0));
+
+        for (renderer_idx, renderer) in test_renderers()?.iter_mut().enumerate() {
+            for filters in [
+                smallvec![blur, chromatic],
+                smallvec![chromatic, blur],
+                smallvec![chromatic, chromatic, blur],
+                SmallVec::from_elem(chromatic, 12),
+            ] {
+                let mut chain = Scene::default();
+                chain.insert_primitive(test_quad(full, full, gpui::hsla(1.0 / 3.0, 1.0, 0.5, 1.0)));
+                test_group(&mut chain, full, 1.0, filters.clone(), |scene| {
+                    scene.insert_primitive(test_quad(shape, full, white().opacity(0.5)));
+                });
+                chain.finish();
+
+                let boundary = |filter| test_boundary(full, full, 1.0, smallvec![filter]);
+                let mut nested = Scene::default();
+                nested.insert_primitive(test_quad(
+                    full,
+                    full,
+                    gpui::hsla(1.0 / 3.0, 1.0, 0.5, 1.0),
+                ));
+
+                for filter in filters.iter().rev() {
+                    nested.insert_primitive(boundary(*filter));
+                }
+
+                nested.insert_primitive(test_quad(shape, full, white().opacity(0.5)));
+
+                for filter in &filters {
+                    nested.insert_primitive(gpui::FilterBoundary {
+                        is_start: false,
+                        ..boundary(*filter)
+                    });
+                }
+
+                nested.finish();
+                let chain_image = renderer.render_scene_to_image(&chain, target)?;
+                let nested_image = renderer.render_scene_to_image(&nested, target)?;
+                assert!(
+                    chain_image
+                        .as_raw()
+                        .iter()
+                        .zip(nested_image.as_raw())
+                        .all(|(left, right)| left.abs_diff(*right) <= 2),
+                    "renderer {renderer_idx}, chain {filters:?} differs from nested filtering"
+                );
+            }
+
+            let fresh = chromatic_content_scene(smallvec![chromatic], 1.0, 1.0);
+            let original = renderer.render_scene_to_image(&fresh, target)?;
+            renderer
+                .render_scene_to_image(&fresh, gpui::size(DevicePixels(33), DevicePixels(25)))?;
+            let resized = renderer.render_scene_to_image(&fresh, target)?;
+            assert_eq!(
+                original, resized,
+                "renderer {renderer_idx}: scratch after resize"
+            );
+        }
+
+        Ok(())
+    }
+
+    #[cfg(all(feature = "test-support", not(target_family = "wasm")))]
+    #[test]
+    fn chromatic_aberration_backdrops_clip_and_inherit_parent_content() -> anyhow::Result<()> {
+        let full = test_bounds(0.0, 0.0, 32.0, 24.0);
+        let target = gpui::size(DevicePixels(32), DevicePixels(24));
+        let filters = smallvec![gpui::ScaledFilter::ChromaticAberration(gpui::point(
+            ScaledPixels(2.0),
+            ScaledPixels(0.0)
+        ))];
+
+        for (renderer_idx, renderer) in test_renderers()?.iter_mut().enumerate() {
+            for smoothing in [0.0, 0.6] {
+                for inherited in [false, true] {
+                    let mut scene = Scene::default();
+                    scene.insert_primitive(test_quad(full, full, gpui::black()));
+                    scene.insert_primitive(test_quad(
+                        test_bounds(6.0, 0.0, 8.0, 24.0),
+                        full,
+                        white(),
+                    ));
+                    let backdrop = BackdropFilter {
+                        bounds: test_bounds(4.0, 4.0, 20.0, 16.0),
+                        content_mask: gpui::ContentMask {
+                            bounds: full,
+                            ..Default::default()
+                        },
+                        corner_radii: gpui::Corners::all(ScaledPixels(4.0)),
+                        corner_smoothing: smoothing,
+                        filters: filters.clone(),
+                        opacity: 1.0,
+                        ..Default::default()
+                    };
+
+                    if inherited {
+                        test_group(&mut scene, full, 0.5, smallvec![], |scene| {
+                            scene.insert_primitive(backdrop);
+                        });
+                    } else {
+                        scene.insert_primitive(backdrop);
+                    }
+
+                    scene.finish();
+                    let image = renderer.render_scene_to_image(&scene, target)?;
+                    let expected = if inherited { 128 } else { 255 };
+                    let actual = image.get_pixel(14, 12).0;
+                    assert!(
+                        actual[0].abs_diff(expected) <= 2 && actual[1] == 0 && actual[2] == 0,
+                        "renderer {renderer_idx}, smoothing {smoothing}, inherited {inherited}: {actual:?}"
+                    );
+                    assert_eq!(image.get_pixel(14, 2).0, [0, 0, 0, 255]);
+                    assert_eq!(image.get_pixel(4, 4).0, [0, 0, 0, 255]);
                 }
             }
         }

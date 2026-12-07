@@ -1,7 +1,7 @@
 use super::{
     WgpuRenderer, begin_color_render_pass,
     buffers::{InstanceTransport, InstanceUpload},
-    filters::{FILTER_UNIFORMS_PER_COMPOSITE, FrameUniformRequirements},
+    filters::FrameUniformRequirements,
     path_types,
 };
 use gpui::{
@@ -9,7 +9,7 @@ use gpui::{
     Scene, ScenePlanRequirements, Shadow, SubpixelSprite, Underline,
 };
 use gpui_render::TargetStack;
-use gpui_render::blur::{FilterCompositeClip, FilterCompositeParameters};
+use gpui_render::blur::FilterCompositeParameters;
 use gpui_render::shaders::{
     common::{FontRasterizationUniforms, GlobalUniforms, ShaderBool},
     interface as shader_interface,
@@ -300,8 +300,7 @@ impl FrameRequirements {
             storage_bytes,
             instance_batches,
             uniforms: FrameUniformRequirements {
-                filter_count: FILTER_UNIFORMS_PER_COMPOSITE
-                    * (planned.backdrop_filter_count + planned.isolated_filter_count) as u64
+                filter_count: planned.filter_pass_count as u64
                     + u64::from(planned.uses_offscreen_target)
                     + if planned.isolated_target_count > 0 {
                         (planned.backdrop_filter_count * (planned.isolated_target_count + 1)) as u64
@@ -430,19 +429,12 @@ impl<'a> FrameEncoder<'a> {
                             )
                         });
                         let source = snapshot.as_ref().unwrap_or_else(|| self.targets.current());
-                        self.renderer.blur_and_composite(
+                        self.renderer.filter_and_composite(
                             &mut self.encoder,
                             source,
                             self.targets.current(),
-                            FilterCompositeParameters {
-                                bounds: filter.bounds,
-                                content_mask: filter.content_mask.bounds,
-                                corner_radii: filter.corner_radii,
-                                corner_smoothing: filter.corner_smoothing,
-                                blur_radius: filter.max_blur_radius(),
-                                opacity: filter.opacity,
-                                clip: FilterCompositeClip::RoundedBounds,
-                            },
+                            &filter.filters,
+                            FilterCompositeParameters::backdrop(filter),
                         );
                     }
                     pass = begin_scene_render_pass(
@@ -492,19 +484,12 @@ impl<'a> FrameEncoder<'a> {
                     drop(pass);
                     let (filtered, parent) = self.targets.exit();
                     let boundary = &self.scene.filter_boundaries[*boundary_index];
-                    self.renderer.blur_and_composite(
+                    self.renderer.filter_and_composite(
                         &mut self.encoder,
                         &filtered,
                         parent,
-                        FilterCompositeParameters {
-                            bounds: boundary.bounds,
-                            content_mask: boundary.content_mask.bounds,
-                            corner_radii: boundary.corner_radii,
-                            corner_smoothing: boundary.corner_smoothing,
-                            blur_radius: boundary.max_blur_radius(),
-                            opacity: boundary.opacity,
-                            clip: FilterCompositeClip::ContentShape,
-                        },
+                        &boundary.filters,
+                        FilterCompositeParameters::content(boundary),
                     );
                     pass = begin_scene_render_pass(
                         self.renderer,

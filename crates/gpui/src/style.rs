@@ -536,6 +536,8 @@ impl BoxShadow {
 pub enum Filter {
     /// A gaussian blur with the given radius, in logical pixels. Maps to CSS `blur(<px>)`.
     Blur(Pixels),
+    /// Shift red by this logical-pixel offset and blue by its inverse, leaving green fixed.
+    ChromaticAberration(Point<Pixels>),
 }
 
 impl Filter {
@@ -548,6 +550,9 @@ impl Filter {
     pub fn is_identity(&self) -> bool {
         match self {
             Filter::Blur(radius) => *radius <= Pixels::ZERO,
+            Filter::ChromaticAberration(offset) => {
+                chromatic_offset_is_identity(offset.x.0, offset.y.0)
+            }
         }
     }
 
@@ -556,6 +561,9 @@ impl Filter {
     pub fn scale(&self, factor: f32) -> ScaledFilter {
         match self {
             Filter::Blur(radius) => ScaledFilter::Blur(radius.scale(factor)),
+            Filter::ChromaticAberration(offset) => {
+                ScaledFilter::ChromaticAberration(offset.scale(factor))
+            }
         }
     }
 }
@@ -571,6 +579,24 @@ impl Filter {
 pub enum ScaledFilter {
     /// A gaussian blur with the given radius, in scaled (device) pixels.
     Blur(ScaledPixels),
+    /// A chromatic aberration offset in device pixels.
+    ChromaticAberration(Point<ScaledPixels>),
+}
+
+impl ScaledFilter {
+    /// Whether this device-space filter can be skipped without changing the image.
+    pub fn is_identity(&self) -> bool {
+        match self {
+            Self::Blur(radius) => !radius.0.is_finite() || radius.0 <= 0.0,
+            Self::ChromaticAberration(offset) => {
+                chromatic_offset_is_identity(offset.x.0, offset.y.0)
+            }
+        }
+    }
+}
+
+fn chromatic_offset_is_identity(x: f32, y: f32) -> bool {
+    !x.is_finite() || !y.is_finite() || (x == 0.0 && y == 0.0)
 }
 
 /// How to handle whitespace in text
@@ -2033,5 +2059,48 @@ mod tests {
         assert_eq!(inset.color, gradient);
         assert!(inset.inset);
         assert_eq!(style.ring, RingStyle::default());
+    }
+
+    #[test]
+    fn chromatic_aberration_scales_and_skips_invalid_offsets() {
+        let offset = point(px(-2.0), px(0.5));
+        let filter = Filter::ChromaticAberration(offset);
+        assert!(!filter.is_identity());
+        assert_eq!(
+            filter.scale(2.0),
+            ScaledFilter::ChromaticAberration(point(ScaledPixels(-4.0), ScaledPixels(1.0))),
+        );
+
+        for offset in [
+            point(px(0.0), px(0.0)),
+            point(px(f32::NAN), px(1.0)),
+            point(px(1.0), px(f32::INFINITY)),
+        ] {
+            let filter = Filter::ChromaticAberration(offset);
+            assert!(filter.is_identity());
+            assert!(filter.scale(2.0).is_identity());
+        }
+    }
+
+    #[test]
+    fn chromatic_aberration_builders_append_and_filter_setters_replace() {
+        let offset = point(px(2.0), px(0.5));
+        let mut element = crate::div()
+            .blur(px(3.0))
+            .chromatic_aberration(offset)
+            .backdrop_blur(px(4.0))
+            .backdrop_chromatic_aberration(offset);
+        assert_eq!(
+            element.style().filter.as_deref(),
+            Some(&[Filter::Blur(px(3.0)), Filter::ChromaticAberration(offset),][..])
+        );
+        assert_eq!(
+            element.style().backdrop_filter.as_deref(),
+            Some(&[Filter::Blur(px(4.0)), Filter::ChromaticAberration(offset),][..])
+        );
+
+        let mut element = element.filter(vec![]).backdrop_filter(vec![]);
+        assert_eq!(element.style().filter, Some(vec![]));
+        assert_eq!(element.style().backdrop_filter, Some(vec![]));
     }
 }

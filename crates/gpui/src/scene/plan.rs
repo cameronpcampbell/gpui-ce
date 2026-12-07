@@ -1,4 +1,5 @@
 use super::{AtlasTextureId, BatchIterator, FilterBoundary, Scene};
+use crate::ScaledFilter;
 use smallvec::SmallVec;
 use std::ops::Range;
 
@@ -46,6 +47,8 @@ pub struct ScenePlanRequirements {
     pub uses_path_target: bool,
     pub uses_offscreen_target: bool,
     pub uses_blur_target: bool,
+    pub filter_scratch_target_count: usize,
+    pub filter_pass_count: usize,
 }
 
 /// A compiled scene command stream, built by [`Scene::finish`] and shared by every renderer.
@@ -95,7 +98,7 @@ impl ScenePlan {
                         if target.is_isolated() {
                             isolated_depth += 1;
                             requirements.uses_offscreen_target = true;
-                            requirements.uses_blur_target |= boundary.max_blur_radius() > 0.0;
+                            requirements.include_filters(&boundary.filters, true);
                             requirements.isolated_target_count =
                                 requirements.isolated_target_count.max(isolated_depth);
                         }
@@ -125,9 +128,9 @@ impl ScenePlan {
                 }
                 batch => {
                     if let PrimitiveBatch::BackdropFilters(range) = &batch {
-                        requirements.uses_blur_target |= scene.backdrop_filters[range.clone()]
-                            .iter()
-                            .any(|filter| filter.max_blur_radius() > 0.0);
+                        for filter in &scene.backdrop_filters[range.clone()] {
+                            requirements.include_filters(&filter.filters, false);
+                        }
                     }
 
                     requirements.include_batch(&batch);
@@ -164,6 +167,31 @@ impl ScenePlan {
 }
 
 impl ScenePlanRequirements {
+    fn include_filters(&mut self, filters: &[ScaledFilter], content: bool) {
+        let mut filters = filters.iter().filter(|filter| !filter.is_identity());
+        let Some(last) = filters.next_back() else {
+            self.filter_pass_count += usize::from(content);
+
+            return;
+        };
+
+        // Intermediate filters always write full-resolution scratch. A final blur
+        // composites directly from its downsampled result.
+        let mut scratch_writes = 0;
+        let mut blur_count = usize::from(matches!(last, ScaledFilter::Blur(_)));
+
+        for filter in filters {
+            scratch_writes += 1;
+            blur_count += usize::from(matches!(filter, ScaledFilter::Blur(_)));
+        }
+
+        scratch_writes += usize::from(matches!(last, ScaledFilter::ChromaticAberration(_)));
+        self.uses_blur_target |= blur_count > 0;
+        self.filter_pass_count += blur_count * 3 + scratch_writes + 1;
+        self.filter_scratch_target_count =
+            self.filter_scratch_target_count.max(scratch_writes.min(2));
+    }
+
     fn include_batch(&mut self, batch: &PrimitiveBatch) {
         match batch {
             PrimitiveBatch::Shadows { range, .. }

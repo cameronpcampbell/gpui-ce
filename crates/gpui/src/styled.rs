@@ -2,7 +2,7 @@ use crate::{
     self as gpui, AbsoluteLength, AlignContent, AlignItems, AlignSelf, BorderStyle, CursorStyle,
     DefiniteLength, Display, Edges, Fill, Filter, FlexDirection, FlexWrap, Font, FontFeatures,
     FontStyle, FontWeight, FontWidth, GridPlacement, GridTemplate, GridTemplateMinSize,
-    JustifyContent, LayoutDirection, Length, Pixels, SharedString, StrikethroughStyle,
+    JustifyContent, LayoutDirection, Length, Pixels, Point, SharedString, StrikethroughStyle,
     StyleRefinement, TextAlign, TextOverflow, TextStyleRefinement, TextTransform, UnderlineStyle,
     UnicodeBidi, VerticalAlign, WhiteSpace, px, relative, rems,
 };
@@ -86,6 +86,18 @@ pub trait Styled: Sized {
         self
     }
 
+    /// Apply chromatic aberration to this element and its children as a group.
+    /// Red moves by `offset` in logical pixels, blue moves oppositely, and green stays fixed.
+    /// Appends to the content filter chain. A zero offset has no effect.
+    fn chromatic_aberration(mut self, offset: Point<Pixels>) -> Self {
+        self.style()
+            .filter
+            .get_or_insert_with(Vec::new)
+            .push(Filter::ChromaticAberration(offset));
+
+        self
+    }
+
     /// Set (replacing any existing) the full list of filters applied to this element's own
     /// content, like CSS `filter`. To add a single filter to the chain instead, use the
     /// convenience setters such as [`Styled::blur`].
@@ -105,6 +117,18 @@ pub trait Styled: Sized {
             .backdrop_filter
             .get_or_insert_with(Vec::new)
             .push(Filter::Blur(radius.into()));
+        self
+    }
+
+    /// Apply chromatic aberration to the content behind this element.
+    /// Appends to the backdrop filter chain and clips the result to this element's shape.
+    /// The offset uses logical pixels, with the same channel directions as [`Styled::chromatic_aberration`].
+    fn backdrop_chromatic_aberration(mut self, offset: Point<Pixels>) -> Self {
+        self.style()
+            .backdrop_filter
+            .get_or_insert_with(Vec::new)
+            .push(Filter::ChromaticAberration(offset));
+
         self
     }
 
