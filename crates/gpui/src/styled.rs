@@ -2,9 +2,9 @@ use crate::{
     self as gpui, AbsoluteLength, AlignContent, AlignItems, AlignSelf, BorderStyle, CursorStyle,
     DefiniteLength, Display, Edges, Fill, Filter, FlexDirection, FlexWrap, Font, FontFeatures,
     FontStyle, FontWeight, FontWidth, GridPlacement, GridTemplate, GridTemplateMinSize,
-    JustifyContent, LayoutDirection, Length, Pixels, Rems, SharedString, StrikethroughStyle,
-    StyleRefinement, TextAlign, TextOverflow, TextStyleRefinement, TextTransform, UnderlineStyle,
-    UnicodeBidi, VerticalAlign, WhiteSpace, px, relative, rems,
+    JustifyContent, LayoutDirection, Length, MergeMode, Pixels, Rems, SharedString,
+    StrikethroughStyle, StyleRefinement, TextAlign, TextOverflow, TextStyleRefinement,
+    TextTransform, UnderlineStyle, UnicodeBidi, VerticalAlign, WhiteSpace, px, relative, rems,
 };
 pub use gpui_macros::{
     border_style_methods, box_shadow_style_methods, cursor_style_methods, margin_style_methods,
@@ -126,6 +126,32 @@ pub trait Styled: Sized {
     gpui_macros::cursor_style_methods!();
     gpui_macros::border_style_methods!();
     gpui_macros::box_shadow_style_methods!();
+
+    /// Enables liquid fill and border decoration for this box.
+    /// Neighboring siblings and parent/child boxes can form connected liquid shapes.
+    /// Connections are transitive, and ordinary boxes still establish parent boundaries.
+    fn merge_liquid(mut self) -> Self {
+        self.style().merge = Some(MergeMode::Liquid);
+
+        self
+    }
+
+    /// Joins touching and overlapping boxes without blending their materials.
+    /// Positive gaps and contact at a single point remain separate.
+    fn merge_union(mut self) -> Self {
+        self.style().merge = Some(MergeMode::Union);
+
+        self
+    }
+
+    /// Sets the distance over which neighboring liquid materials blend.
+    /// The radius is applied when liquid merge is enabled.
+    /// Negative and non-finite values resolve to zero when painted.
+    fn merge_blend_radius(mut self, radius: impl Into<Pixels>) -> Self {
+        self.style().merge_blend_radius = Some(radius.into());
+
+        self
+    }
 
     /// Sets the inline direction of this element and its logical descendants.
     ///

@@ -67,22 +67,9 @@ pub mod quad {
         let corner_radius = pick_corner_radius(center_to_point, quad.corner_radii);
         let corner_to_point = abs(center_to_point) - half_size;
         let corner_center_to_point = corner_to_point + corner_radius;
-        let border = vec2f(
-            select(
-                quad.border_widths.right,
-                quad.border_widths.left,
-                center_to_point.x < 0.0,
-            ),
-            select(
-                quad.border_widths.bottom,
-                quad.border_widths.top,
-                center_to_point.y < 0.0,
-            ),
-        );
-        let reduced_border = vec2f(
-            select(border.x, -PIXEL_ANTIALIAS_RADIUS, border.x == 0.0),
-            select(border.y, -PIXEL_ANTIALIAS_RADIUS, border.y == 0.0),
-        );
+        let border = quad_border_widths(quad, center_to_point, 4u32);
+        let reduced_border = antialiased_border_widths(border);
+
         QuadGeometry {
             point,
             center_to_point,
@@ -122,6 +109,228 @@ pub mod quad {
             geometry.corner_radius - geometry.reduced_border,
         );
         quarter_ellipse_signed_distance(geometry.corner_center_to_point, ellipse_radii)
+    }
+
+    /// The geometric inset value, with negative values inside and no raster early-outs.
+    /// This preserves the ordinary contour, but is not itself a unit distance.
+    pub fn inner_contour_value(quad: Quad, position: Vec2f, prepared: PreparedCorners) -> f32 {
+        let geometry = quad_geometry(quad, position);
+        let border = quad_border_widths(quad, geometry.center_to_point, 4u32);
+        let inset = abs(geometry.center_to_point) - Bounds::half_size(quad.bounds) + border;
+
+        if quad.corner_smoothing <= 0.0 {
+            let radii = max(vec2f(0.0, 0.0), geometry.corner_radius - border);
+
+            if radii.x <= 0.0 || radii.y <= 0.0 {
+                return length(max(inset, vec2f(0.0, 0.0))) + min(max(inset.x, inset.y), 0.0);
+            }
+
+            if geometry.corner_center_to_point.x <= 0.0 || geometry.corner_center_to_point.y <= 0.0
+            {
+                return max(inset.x, inset.y);
+            }
+
+            return -quarter_ellipse_signed_distance(geometry.corner_center_to_point, radii);
+        }
+
+        let sample = smoothed_quad_sample(quad, position, prepared);
+
+        if sample.signed_distance.segment == FIGMA_SEGMENT_STRAIGHT {
+            return max(inset.x, inset.y);
+        }
+
+        let corner_border = quad_border_widths(quad, geometry.center_to_point, sample.corner);
+
+        return sample.signed_distance.distance
+            + length(corner_border * abs(sample.signed_distance.normal));
+    }
+
+    pub fn has_inner_contour(quad: Quad) -> bool {
+        quad.border_widths.left + quad.border_widths.right < quad.bounds.size.x
+            && quad.border_widths.top + quad.border_widths.bottom < quad.bounds.size.y
+    }
+
+    pub fn segment_delta(point: Vec2f, start: Vec2f, end: Vec2f) -> Vec2f {
+        let delta = end - start;
+        let ratio = clamp(
+            dot(point - start, delta) / max(dot(delta, delta), 0.000001),
+            0.0,
+            1.0,
+        );
+
+        return point - start - delta * ratio;
+    }
+
+    pub fn segment_distance(point: Vec2f, start: Vec2f, end: Vec2f) -> f32 {
+        return length(segment_delta(point, start, end));
+    }
+
+    #[derive(Clone, Copy, Wgsl)]
+    pub struct InsetSegment {
+        pub start: Vec2f,
+        pub end: Vec2f,
+    }
+
+    #[derive(Clone, Copy, Wgsl)]
+    pub struct InsetDistance {
+        pub distance: f32,
+        pub inside: bool,
+    }
+
+    pub fn inset_crosses_ray(position: Vec2f, start: Vec2f, end: Vec2f) -> bool {
+        return (start.y > position.y) != (end.y > position.y)
+            && position.x
+                < start.x + (position.y - start.y) * (end.x - start.x) / (end.y - start.y);
+    }
+
+    /// Fold prepared contour segments without allocating a fragment-local array.
+    pub fn inset_segment_sample(
+        sample: InsetDistance,
+        position: Vec2f,
+        start: Vec2f,
+        end: Vec2f,
+    ) -> InsetDistance {
+        return InsetDistance {
+            distance: min(sample.distance, segment_distance(position, start, end)),
+            inside: sample.inside != inset_crosses_ray(position, start, end),
+        };
+    }
+
+    /// Finalize a genuine inset distance after folding its prepared segments.
+    /// Empty contours have no field contribution and are skipped by the caller.
+    pub fn field_safe_inner_border_signed_distance(sample: InsetDistance) -> f32 {
+        return select(sample.distance, -sample.distance, sample.inside);
+    }
+
+    pub fn quad_border_widths(quad: Quad, center_to_point: Vec2f, corner: u32) -> Vec2f {
+        let left = select(
+            center_to_point.x < 0.0,
+            corner == 0u32 || corner == 3u32,
+            corner < 4u32,
+        );
+        let top = select(center_to_point.y < 0.0, corner < 2u32, corner < 4u32);
+
+        return vec2f(
+            select(quad.border_widths.right, quad.border_widths.left, left),
+            select(quad.border_widths.bottom, quad.border_widths.top, top),
+        );
+    }
+
+    pub fn antialiased_border_widths(border: Vec2f) -> Vec2f {
+        return vec2f(
+            select(border.x, -PIXEL_ANTIALIAS_RADIUS, border.x == 0.0),
+            select(border.y, -PIXEL_ANTIALIAS_RADIUS, border.y == 0.0),
+        );
+    }
+
+    pub fn straight_inner_corner(quad: Quad, center_to_point: Vec2f, border: Vec2f) -> Vec2f {
+        return abs(center_to_point) - Bounds::half_size(quad.bounds)
+            + antialiased_border_widths(border);
+    }
+
+    pub fn smoothed_quad_sample(
+        quad: Quad,
+        position: Vec2f,
+        prepared: PreparedCorners,
+    ) -> FigmaRectangleSample {
+        return figma_smooth_rectangle_sample(
+            position,
+            quad.bounds,
+            quad.corner_radii,
+            prepared.horizontal_reaches,
+            prepared.vertical_reaches,
+            prepared.smoothing_factors,
+        );
+    }
+
+    pub fn smoothed_inner_border_distance(
+        sample: FigmaRectangleSample,
+        border: Vec2f,
+        inset: Vec2f,
+    ) -> f32 {
+        if sample.signed_distance.segment == FIGMA_SEGMENT_STRAIGHT {
+            return -max(inset.x, inset.y);
+        }
+
+        let normal = abs(sample.signed_distance.normal);
+        let active_sides = vec2f(
+            select(0.0, 1.0, border.x > 0.0),
+            select(0.0, 1.0, border.y > 0.0),
+        );
+        let effective_width = length(border * normal)
+            - PIXEL_ANTIALIAS_RADIUS * (1.0 - length(active_sides * normal));
+
+        return -(sample.signed_distance.distance + effective_width);
+    }
+
+    /// Prepares a quad's corners with the caller's superellipse eligibility.
+    pub fn prepare_quad_corners(quad: Quad, allow_superellipse: bool) -> PreparedCorners {
+        return prepare_corners(
+            quad.bounds.size,
+            quad.corner_radii,
+            quad.corner_smoothing,
+            allow_superellipse,
+        );
+    }
+
+    pub fn quad_fill_coverage(quad: Quad, position: Vec2f, prepared: PreparedCorners) -> f32 {
+        let distance = prepared_corner_signed_distance(
+            position,
+            quad.bounds,
+            quad.corner_radii,
+            quad.corner_smoothing,
+            prepared,
+        );
+
+        return antialiased_coverage(distance);
+    }
+
+    /// Coverage for the two ordinary div decoration phases, including zero-side AA.
+    pub fn ordinary_quad_coverage(quad: Quad, position: Vec2f, prepared: PreparedCorners) -> Vec2f {
+        let fill_prepared = prepare_quad_corners(quad, true);
+
+        return ordinary_quad_coverage_prepared(quad, position, prepared, fill_prepared);
+    }
+
+    /// Samples ordinary coverage when the fill shares the packed corner parameters.
+    pub fn ordinary_quad_coverage_with_fill_power(
+        quad: Quad,
+        position: Vec2f,
+        prepared: PreparedCorners,
+        fill_power: f32,
+    ) -> Vec2f {
+        let mut fill_prepared = prepared;
+        fill_prepared.superellipse_power = fill_power;
+
+        return ordinary_quad_coverage_prepared(quad, position, prepared, fill_prepared);
+    }
+
+    pub fn ordinary_quad_coverage_prepared(
+        quad: Quad,
+        position: Vec2f,
+        prepared: PreparedCorners,
+        fill_prepared: PreparedCorners,
+    ) -> Vec2f {
+        if Edges::is_zero(quad.border_widths) {
+            return vec2f(quad_fill_coverage(quad, position, prepared), 0.0);
+        }
+
+        let fill_coverage = quad_fill_coverage(quad, position, fill_prepared);
+
+        let geometry = quad_geometry(quad, position);
+        let mut distances = border_distances(geometry);
+
+        if quad.corner_smoothing > 0.0 {
+            let sample = smoothed_quad_sample(quad, position, prepared);
+            let border = quad_border_widths(quad, geometry.center_to_point, sample.corner);
+            let inset = straight_inner_corner(quad, geometry.center_to_point, border);
+            distances.outer = sample.signed_distance.distance;
+            distances.inner = smoothed_inner_border_distance(sample, border, inset);
+        }
+
+        let outer = antialiased_coverage(distances.outer);
+
+        return vec2f(fill_coverage, outer * antialiased_coverage(distances.inner));
     }
 
     pub fn border_distances(geometry: QuadGeometry) -> BorderDistances {
@@ -489,16 +698,24 @@ pub mod quad {
         }
 
         let dash_length = max(quad.border_dashed_length, 0.0) / dash_period_per_width;
-        let perimeter = dash.perimeter - select(0.0, dash_length, geometry.unrounded);
+
+        return fitted_dash_coverage(dash, dash_length, geometry.unrounded);
+    }
+
+    pub fn fitted_dash_coverage(dash: DashPosition, dash_length: f32, unrounded: bool) -> f32 {
+        let perimeter = dash.perimeter - select(0.0, dash_length, unrounded);
 
         if perimeter >= 1.0 {
             let period = perimeter / floor(perimeter);
-            dash_coverage(dash.position, period, dash_length, dash.velocity)
-        } else if geometry.unrounded && perimeter > dash_length {
-            dash_coverage(dash.position, perimeter, dash_length, dash.velocity)
-        } else {
-            1.0
+
+            return dash_coverage(dash.position, period, dash_length, dash.velocity);
         }
+
+        if unrounded && perimeter > dash_length {
+            return dash_coverage(dash.position, perimeter, dash_length, dash.velocity);
+        }
+
+        return 1.0;
     }
 
     #[derive(Clone, Copy, Wgsl)]
@@ -664,10 +881,8 @@ pub mod quad {
     ) -> SmoothedQuadVarying {
         let quad = get!(QUADS)[instance_id as usize];
         let vertex = prepare_quad_vertex(vertex_id, instance_id, quad);
-        let prepared = prepare_corners(
-            quad.bounds.size,
-            quad.corner_radii,
-            quad.corner_smoothing,
+        let prepared = prepare_quad_corners(
+            quad,
             quad.border_style == BorderStyle::Solid && Edges::is_zero(quad.border_widths),
         );
 
@@ -709,62 +924,16 @@ pub mod quad {
         };
 
         if Edges::is_zero(quad.border_widths) {
-            let distance = prepared_corner_signed_distance(
-                input.position.xy(),
-                quad.bounds,
-                quad.corner_radii,
-                quad.corner_smoothing,
-                prepared,
-            );
+            let coverage = quad_fill_coverage(quad, input.position.xy(), prepared);
 
-            return blend_color(fill_color, antialiased_coverage(distance) * fade);
+            return blend_color(fill_color, coverage * fade);
         }
 
         let geometry = quad_geometry(quad, input.position.xy());
-        let rectangle_sample = figma_smooth_rectangle_sample(
-            input.position.xy(),
-            quad.bounds,
-            quad.corner_radii,
-            prepared.horizontal_reaches,
-            prepared.vertical_reaches,
-            prepared.smoothing_factors,
-        );
-        let mut border = vec2f(
-            select(
-                quad.border_widths.right,
-                quad.border_widths.left,
-                geometry.center_to_point.x < 0.0,
-            ),
-            select(
-                quad.border_widths.bottom,
-                quad.border_widths.top,
-                geometry.center_to_point.y < 0.0,
-            ),
-        );
-
-        match rectangle_sample.corner {
-            0u32 => {
-                border = vec2f(quad.border_widths.left, quad.border_widths.top);
-            }
-            1u32 => {
-                border = vec2f(quad.border_widths.right, quad.border_widths.top);
-            }
-            2u32 => {
-                border = vec2f(quad.border_widths.right, quad.border_widths.bottom);
-            }
-            3u32 => {
-                border = vec2f(quad.border_widths.left, quad.border_widths.bottom);
-            }
-            _ => {}
-        }
-
-        let reduced_border = vec2f(
-            select(border.x, -PIXEL_ANTIALIAS_RADIUS, border.x == 0.0),
-            select(border.y, -PIXEL_ANTIALIAS_RADIUS, border.y == 0.0),
-        );
-        let half_size = Bounds::half_size(quad.bounds);
-        let corner_to_point = abs(geometry.center_to_point) - half_size;
-        let straight_border_inner_corner_to_point = corner_to_point + reduced_border;
+        let rectangle_sample = smoothed_quad_sample(quad, input.position.xy(), prepared);
+        let border = quad_border_widths(quad, geometry.center_to_point, rectangle_sample.corner);
+        let straight_border_inner_corner_to_point =
+            straight_inner_corner(quad, geometry.center_to_point, border);
         let near_curve = rectangle_sample.signed_distance.segment != FIGMA_SEGMENT_STRAIGHT;
 
         if straight_border_inner_corner_to_point.x < -PIXEL_ANTIALIAS_RADIUS
@@ -775,23 +944,11 @@ pub mod quad {
         }
 
         let outer = rectangle_sample.signed_distance.distance;
-        let mut inner = 0.0;
-
-        if near_curve {
-            let normal = abs(rectangle_sample.signed_distance.normal);
-            let active_sides = vec2f(
-                select(0.0, 1.0, border.x > 0.0),
-                select(0.0, 1.0, border.y > 0.0),
-            );
-            let effective_width = length(border * normal)
-                - PIXEL_ANTIALIAS_RADIUS * (1.0 - length(active_sides * normal));
-            inner = -(outer + effective_width);
-        } else {
-            inner = -max(
-                straight_border_inner_corner_to_point.x,
-                straight_border_inner_corner_to_point.y,
-            );
-        }
+        let inner = smoothed_inner_border_distance(
+            rectangle_sample,
+            border,
+            straight_border_inner_corner_to_point,
+        );
 
         let mut color = fill_color;
 

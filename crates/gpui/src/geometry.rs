@@ -2175,13 +2175,11 @@ impl Edges<Pixels> {
             left: self.left.scale(factor),
         }
     }
+}
 
+impl<T: Copy + Debug + Default + Ord> Edges<T> {
     /// Returns the maximum value of any edge.
-    ///
-    /// # Returns
-    ///
-    /// The maximum `Pixels` value among all four edges.
-    pub fn max(&self) -> Pixels {
+    pub fn max(&self) -> T {
         self.top.max(self.right).max(self.bottom).max(self.left)
     }
 }
@@ -2482,14 +2480,12 @@ impl Corners<Pixels> {
             bottom_left: self.bottom_left.scale(factor),
         }
     }
+}
 
+impl<T: Copy + Debug + Default + Ord> Corners<T> {
     /// Returns the maximum value of any corner.
-    ///
-    /// # Returns
-    ///
-    /// The maximum `Pixels` value among all four corners.
     #[must_use]
-    pub fn max(&self) -> Pixels {
+    pub fn max(&self) -> T {
         self.top_left
             .max(self.top_right)
             .max(self.bottom_right)

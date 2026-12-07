@@ -1,9 +1,10 @@
 use crate::{
-    AbsoluteLength, App, Background, BorderStyle, Bounds, ColorExt, ContentMask, Corners,
-    CornersRefinement, CursorStyle, DefiniteLength, DevicePixels, Edges, EdgesRefinement, Font,
-    FontFallbacks, FontFeatures, FontStyle, FontWeight, FontWidth, GridLocation, Length, PaintQuad,
-    Pixels, Point, PointRefinement, ScaledPixels, SharedString, Size, SizeRefinement, Styled,
-    TextRun, Window, black, phi, point, px, rems, size,
+    AbsoluteLength, App, Background, BorderStyle, Bounds, CandidateOverlap, ColorExt, ContentMask,
+    Corners, CornersRefinement, CursorStyle, DefiniteLength, DevicePixels, Edges, EdgesRefinement,
+    Font, FontFallbacks, FontFeatures, FontStyle, FontWeight, FontWidth, GridLocation, Length,
+    MergeBounds, MergeMemberId, MergePhase, PaintQuad, Pixels, Point, PointRefinement,
+    ScaledPixels, SharedString, Size, SizeRefinement, Styled, TextRun, Window, black, phi, point,
+    prepare_liquid_merge_box, prepare_union_merge_box, px, rems, size,
 };
 use collections::HashSet;
 use palette::{Hsla, IntoColor, rgb::Rgba};
@@ -11,6 +12,23 @@ use refineable::Refineable;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::{iter, mem, ops::Range};
+
+type RegisterMergeBox<'a> = dyn Fn(&mut Window, PaintQuad) -> Option<MergeMemberId> + 'a;
+
+fn register_union_box(window: &mut Window, quad: PaintQuad) -> Option<MergeMemberId> {
+    window.register_merge_box_with_overlap(
+        quad,
+        Some(CandidateOverlap::Closed),
+        |bounds, scale, quad| {
+            let canonical_bounds = MergeBounds {
+                minimum: bounds.origin.scale(scale),
+                maximum: bounds.bottom_right().scale(scale),
+            };
+
+            prepare_union_merge_box(quad, canonical_bounds)
+        },
+    )
+}
 
 /// Lets a custom element read the `debug_below` setting in debug builds.
 ///
@@ -20,6 +38,18 @@ pub struct DebugBelow;
 
 #[cfg(debug_assertions)]
 impl crate::Global for DebugBelow {}
+
+/// How neighboring box backgrounds and borders connect.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub enum MergeMode {
+    /// Paint ordinary independent box decorations.
+    #[default]
+    None,
+    /// Join touching and overlapping layout rectangles, retaining member paints.
+    Union,
+    /// Connect nearby boxes with the liquid field and blend their materials.
+    Liquid,
+}
 
 /// How an image is sized and positioned inside an element's bounds.
 pub enum ObjectFit {
@@ -358,6 +388,12 @@ pub struct Style {
 
     /// The fill color of this element
     pub background: Option<Fill>,
+
+    /// How this box connects its background and border to neighboring boxes.
+    pub merge: MergeMode,
+
+    /// The distance over which neighboring liquid materials blend.
+    pub merge_blend_radius: Pixels,
 
     /// The background painted into the border of this element
     pub border_color: Option<Background>,
@@ -1014,10 +1050,44 @@ impl Style {
         cx: &mut App,
         continuation: impl FnOnce(&mut Window, &mut App),
     ) {
+        let liquid = |window: &mut Window, quad| {
+            window.register_merge_box_with_overlap(
+                quad,
+                Some(CandidateOverlap::Strict),
+                |_bounds, scale, quad| {
+                    prepare_liquid_merge_box(
+                        quad,
+                        self.merge_blend_radius.scale(scale),
+                        px(24.).scale(scale),
+                    )
+                },
+            )
+        };
+
+        let register: Option<&RegisterMergeBox<'_>> = match self.merge {
+            MergeMode::None => None,
+            MergeMode::Liquid => Some(&liquid),
+            MergeMode::Union => Some(&register_union_box),
+        };
+
+        self.paint_with_merge(bounds, window, cx, register, continuation);
+    }
+
+    pub(crate) fn paint_with_merge(
+        &self,
+        bounds: Bounds<Pixels>,
+        window: &mut Window,
+        cx: &mut App,
+        register: Option<&RegisterMergeBox<'_>>,
+        continuation: impl FnOnce(&mut Window, &mut App),
+    ) {
+        window.invalidator.debug_assert_paint();
+        window.next_frame.scene.begin_merge_node();
+
         window.with_element_opacity(self.opacity, |window| {
             if let Some(fragments) = window.current_inline_fragments.clone() {
                 for fragment in fragments.iter() {
-                    self.paint_box(*fragment, window, cx, |_, _| {});
+                    self.paint_box(*fragment, window, cx, register, |_, _| {});
                 }
 
                 continuation(window, cx);
@@ -1025,8 +1095,10 @@ impl Style {
                 return;
             }
 
-            self.paint_box(bounds, window, cx, continuation);
+            self.paint_box(bounds, window, cx, register, continuation);
         });
+
+        window.next_frame.scene.end_merge_node();
     }
 
     fn paint_box(
@@ -1034,6 +1106,7 @@ impl Style {
         bounds: Bounds<Pixels>,
         window: &mut Window,
         cx: &mut App,
+        register: Option<&RegisterMergeBox<'_>>,
         continuation: impl FnOnce(&mut Window, &mut App),
     ) {
         #[cfg(debug_assertions)]
@@ -1080,16 +1153,39 @@ impl Style {
         // unit. A `filter` (CSS `filter`) wraps this whole unit so the renderer blurs the element
         // and its children together as one group; without a filter it paints directly.
         let paint_box = |window: &mut Window, cx: &mut App| {
-            let background_color = self.background.as_ref().and_then(Fill::color);
-            if background_color.is_some_and(|color| !color.is_transparent()) {
-                let background_color = background_color.unwrap_or_default();
+            let background = self.background.as_ref().and_then(Fill::color);
+
+            let decoration = || {
+                PaintQuad::new(bounds)
+                    .corner_radii(corner_radii)
+                    .corner_smoothing(corner_smoothing)
+                    .border_style(self.border_style)
+            };
+
+            let border_quad = || {
+                decoration()
+                    .border_widths(self.border_widths.to_pixels(rem_size))
+                    .border_dashed_length(self.border_dashed_length)
+                    .border_dashed_gap(self.border_dashed_gap)
+            };
+
+            let member = register
+                .filter(|_| self.visibility == Visibility::Visible)
+                .and_then(|register| {
+                    let mut quad = border_quad();
+                    quad.background = background.unwrap_or(quad.background);
+                    quad.border_color = self.border_color.unwrap_or(quad.border_color);
+
+                    register(window, quad)
+                });
+
+            if let Some(member) = member {
+                window.paint_merge_phase(member, MergePhase::Fill);
+            } else if let Some(color) = background.filter(|color| !color.is_transparent()) {
                 window.paint_quad(
-                    PaintQuad::new(bounds)
-                        .corner_radii(corner_radii)
-                        .background(background_color)
-                        .border_color(background_color.opacity(0.))
-                        .border_style(self.border_style)
-                        .corner_smoothing(corner_smoothing),
+                    decoration()
+                        .background(color)
+                        .border_color(color.opacity(0.)),
                 );
             }
 
@@ -1101,23 +1197,20 @@ impl Style {
                     std::slice::from_ref(&ring),
                 );
             }
+
             window.paint_inset_shadows(bounds, corner_radii, corner_smoothing, &self.box_shadow);
 
             continuation(window, cx);
 
-            if self.is_border_visible() {
-                let border_widths = self.border_widths.to_pixels(rem_size);
+            if let Some(member) = member {
+                window.paint_merge_phase(member, MergePhase::Border);
+            } else if self.is_border_visible() {
                 let border_color = self.border_color.unwrap_or_default();
+
                 window.paint_quad(
-                    PaintQuad::new(bounds)
-                        .corner_radii(corner_radii)
+                    border_quad()
                         .background(border_color.opacity(0.))
-                        .border_widths(border_widths)
-                        .border_color(border_color)
-                        .border_style(self.border_style)
-                        .corner_smoothing(corner_smoothing)
-                        .border_dashed_length(self.border_dashed_length)
-                        .border_dashed_gap(self.border_dashed_gap),
+                        .border_color(border_color),
                 );
             }
         };
@@ -1188,6 +1281,8 @@ impl Default for Style {
             flex_shrink: 1.0,
             flex_basis: Length::Auto,
             background: None,
+            merge: MergeMode::None,
+            merge_blend_radius: px(8.),
             border_color: None,
             border_style: BorderStyle::default(),
             border_dashed_length: crate::scene::DEFAULT_BORDER_DASHED_LENGTH,
@@ -1733,10 +1828,508 @@ impl From<Position> for taffy::style::Position {
 
 #[cfg(test)]
 mod tests {
-    use crate::{blue, green, hsla, linear_color_stop, linear_gradient, px, red, yellow};
-    use palette::WithAlpha;
-
     use super::*;
+    use crate::{
+        AppContext, Context, IntoElement, LIQUID_MERGE_BEHAVIOR, LiquidMergeParameters,
+        MergeRecord, MergeSourceOptions, ParentElement, PrimitiveBatch, Render, RenderCommand,
+        ScaledMergeBox, Scene, TestApp, blue, canvas, div, green, hsla, linear_color_stop,
+        linear_gradient, px, red, yellow,
+    };
+    use palette::WithAlpha;
+    use std::{cell::Cell, rc::Rc};
+
+    struct MergePaintView<Content> {
+        element: Content,
+    }
+
+    impl<Content, Output> Render for MergePaintView<Content>
+    where
+        Content: FnMut() -> Output + 'static,
+        Output: IntoElement,
+    {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            (self.element)()
+        }
+    }
+
+    #[test]
+    fn cached_liquid_merge_children_reconnect_to_live_siblings_in_the_same_clip() {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Neighbor {
+            Sibling,
+            Unrelated,
+            ClippedParent,
+        }
+
+        let renders = Rc::new(Cell::new(0));
+        let neighbor = Rc::new(Cell::new(Neighbor::Sibling));
+        let mut app = TestApp::new();
+
+        let mut window = app.open_window(|_window, cx| {
+            let renders = renders.clone();
+
+            let child = cx.new(|_cx| MergePaintView {
+                element: move || {
+                    renders.set(renders.get() + 1);
+
+                    div().size_full().merge_liquid().bg(blue())
+                },
+            });
+
+            let neighbor = neighbor.clone();
+
+            MergePaintView {
+                element: move || {
+                    let child_style = StyleRefinement::default().absolute().size(px(40.));
+                    let child = child.clone().cached(child_style);
+
+                    let child = if neighbor.get() == Neighbor::Unrelated {
+                        div()
+                            .absolute()
+                            .size(px(40.))
+                            .child(child)
+                            .into_any_element()
+                    } else {
+                        child.into_any_element()
+                    };
+
+                    let root = div()
+                        .relative()
+                        .size(px(160.))
+                        .overflow_hidden()
+                        .child(child);
+
+                    if neighbor.get() == Neighbor::ClippedParent {
+                        return root.merge_liquid().bg(green());
+                    }
+
+                    root.child(
+                        div()
+                            .absolute()
+                            .left(px(60.))
+                            .size(px(40.))
+                            .merge_liquid()
+                            .bg(green()),
+                    )
+                },
+            }
+        });
+
+        window.draw();
+        let initial_renders = renders.get();
+        assert!(initial_renders > 0);
+
+        for (next, expected) in [
+            (Neighbor::Sibling, 1),
+            (Neighbor::Unrelated, 2),
+            (Neighbor::ClippedParent, 2),
+            (Neighbor::Sibling, 1),
+        ] {
+            window.update(|_view, _window, cx| {
+                neighbor.set(next);
+                cx.notify();
+            });
+
+            window.draw();
+
+            window.update(|_view, window, _cx| {
+                let scene = &window.rendered_frame.scene;
+                let [first, second] = scene.merge_records.as_slice() else {
+                    panic!("expected the cached and live liquid sources");
+                };
+
+                for record in [first, second] {
+                    assert_eq!(
+                        scene.merge_candidate_overlap(record),
+                        Some(CandidateOverlap::Strict)
+                    );
+                }
+
+                let coverage = |record: &MergeRecord| {
+                    record
+                        .source
+                        .raster_bounds
+                        .intersect(&record.source.quad.content_mask.bounds)
+                };
+
+                assert!(!coverage(first).intersect(&coverage(second)).is_empty());
+
+                assert_eq!(
+                    first.source.quad.content_mask == second.source.quad.content_mask,
+                    next != Neighbor::ClippedParent
+                );
+
+                assert_eq!(scene.merge_components.len(), expected);
+            });
+
+            assert_eq!(renders.get(), initial_renders);
+        }
+    }
+
+    #[test]
+    fn style_submits_registered_phases_inside_the_filter_around_children() {
+        let mut app = TestApp::new();
+
+        let mut window = app.open_window(|window, _cx| {
+            window.set_scale_factor(1.3);
+
+            MergePaintView {
+                element: || {
+                    canvas(
+                        |_bounds, _window, _cx| {},
+                        |bounds, _state, window, cx| {
+                            let style = Style {
+                                background: Some(blue().into()),
+                                border_color: Some(red().into()),
+                                border_widths: Edges::all(px(0.5).into()),
+                                filter: vec![Filter::Blur(px(2.))],
+                                ..Style::default()
+                            };
+
+                            let register = |window: &mut Window, quad| {
+                                window.register_merge_box(quad, |_, _, quad| {
+                                    let source = ScaledMergeBox {
+                                        quad,
+                                        raster_bounds: quad.bounds,
+                                    };
+
+                                    (source, MergeSourceOptions::default())
+                                })
+                            };
+
+                            style.paint_with_merge(
+                                bounds,
+                                window,
+                                cx,
+                                Some(&register),
+                                |window, _| {
+                                    window.paint_quad(PaintQuad::new(bounds).background(green()));
+                                },
+                            );
+                        },
+                    )
+                    .size(px(40.))
+                },
+            }
+        });
+
+        window.draw();
+
+        window.update(|_view, window, _cx| {
+            let scene = &window.rendered_frame.scene;
+            let [record] = scene.merge_records.as_slice() else {
+                panic!("expected one registered decoration");
+            };
+
+            assert_eq!(
+                record.source.quad.border_widths,
+                Edges::all(ScaledPixels(0.65))
+            );
+
+            assert!(matches!(
+                scene.render_plan().commands(),
+                [
+                    RenderCommand::BeginFilter { .. },
+                    RenderCommand::Batch(PrimitiveBatch::Merge { .. }),
+                    RenderCommand::Batch(PrimitiveBatch::Quads { .. }),
+                    RenderCommand::Batch(PrimitiveBatch::Merge { .. }),
+                    RenderCommand::EndFilter { .. },
+                ]
+            ));
+
+            assert_eq!(scene.merge_draws[0].phase, MergePhase::Fill);
+            assert_eq!(scene.merge_draws[1].phase, MergePhase::Border);
+        });
+    }
+
+    #[test]
+    fn union_styles_preserve_serialization_and_nested_phase_order() {
+        let refinement = StyleRefinement::default().merge_union();
+        let serialized = serde_json::to_value(&refinement).unwrap();
+        let restored: StyleRefinement = serde_json::from_value(serialized).unwrap();
+        assert_eq!(restored, refinement);
+
+        let mut style = Style::default();
+        style.refine(&restored);
+        assert_eq!(style.merge, MergeMode::Union);
+
+        style.refine(&StyleRefinement {
+            merge: Some(MergeMode::None),
+            ..Default::default()
+        });
+
+        assert_eq!(style.merge, MergeMode::None);
+        let mut app = TestApp::new();
+
+        let mut window = app.open_window(|_window, _cx| MergePaintView {
+            element: || {
+                div().merge_union().w(px(80.)).h(px(60.)).bg(blue()).child(
+                    div()
+                        .merge_union()
+                        .w(px(30.))
+                        .h(px(20.))
+                        .border_2()
+                        .border_color(red())
+                        .child(div().w(px(10.)).h(px(8.)).bg(green())),
+                )
+            },
+        });
+
+        window.draw();
+
+        window.update(|_view, window, _cx| {
+            let scene = &window.rendered_frame.scene;
+            assert_eq!(scene.merge_components.len(), 1);
+            assert_eq!(scene.merge_records.len(), 2);
+            assert_eq!(scene.merge_draws.len(), 4);
+            assert_eq!(scene.quads.len(), 1);
+            assert!(scene.merge_draws[1].order < scene.quads[0].order);
+            assert!(scene.quads[0].order < scene.merge_draws[2].order);
+            assert!(scene.merge_records[0].border_order > scene.merge_records[1].border_order);
+        });
+    }
+
+    #[test]
+    fn union_registration_preserves_layout_endpoints_before_snapping() {
+        let scale_factor = 1.3;
+        let bounds = Bounds::new(point(px(0.1), px(1.1)), size(px(0.2), px(12.3)));
+        let minimum = bounds.origin.scale(scale_factor);
+        let maximum = bounds.bottom_right().scale(scale_factor);
+
+        assert_ne!(maximum.x, bounds.scale(scale_factor).right());
+
+        let mut app = TestApp::new();
+
+        let mut window = app.open_window(|window, _cx| {
+            window.set_scale_factor(scale_factor);
+
+            MergePaintView {
+                element: move || {
+                    canvas(
+                        |_bounds, _window, _cx| {},
+                        move |_bounds, _state, window, _cx| {
+                            let quad = PaintQuad::new(bounds)
+                                .background(blue())
+                                .border_widths(Edges::all(px(0.5)))
+                                .border_color(red());
+
+                            let member = register_union_box(window, quad).unwrap();
+                            window.paint_merge_phase(member, MergePhase::Fill);
+                        },
+                    )
+                    .size_full()
+                },
+            }
+        });
+
+        window.draw();
+
+        window.update(|_view, window, _cx| {
+            let records = &window.rendered_frame.scene.merge_records;
+            assert_eq!(records.len(), 1);
+            let record = &records[0];
+            assert_eq!(record.candidate_bounds.minimum, minimum);
+            assert_eq!(record.candidate_bounds.maximum, maximum);
+            assert_eq!(record.source.quad.bounds.origin, minimum);
+
+            assert_eq!(
+                record.source.quad.border_widths,
+                Edges::all(ScaledPixels(0.65))
+            );
+        });
+    }
+
+    #[test]
+    fn union_style_replay_keeps_closed_policy_and_compatible_neighbors() {
+        let paint_column = |window: &mut Window, cx: &mut App| {
+            let style = Style {
+                background: Some(blue().into()),
+                merge: MergeMode::Union,
+                ..Style::default()
+            };
+
+            let rect = |x, y| Bounds::new(point(px(x), px(y)), size(px(2.0), px(2.0)));
+
+            style.paint(rect(10.0, 12.0), window, cx, |window, cx| {
+                style.paint(rect(10.0, 14.0), window, cx, |window, cx| {
+                    style.paint(rect(10.0, 10.0), window, cx, |_, _| {});
+                });
+                style.paint(rect(10.0, 16.0), window, cx, |_, _| {});
+                style.paint(rect(12.0, 18.0), window, cx, |_, _| {});
+
+                let mask = ContentMask {
+                    bounds: Bounds::new(point(px(5.0), px(5.0)), size(px(30.0), px(30.0))),
+                    ..Default::default()
+                };
+
+                window.with_content_mask(Some(mask), |window| {
+                    style.paint(rect(10.0, 12.0), window, cx, |_, _| {});
+                });
+            });
+
+            for idx in 0..64 {
+                style.paint(rect(10.0, 25.0 + idx as f32 * 5.0), window, cx, |_, _| {});
+            }
+        };
+
+        let mut app = TestApp::new();
+
+        let mut window = app.open_window(|window, _cx| {
+            window.set_scale_factor(1.25);
+
+            MergePaintView {
+                element: move || {
+                    canvas(
+                        |_bounds, _window, _cx| {},
+                        move |_bounds, _state, window, cx| paint_column(window, cx),
+                    )
+                    .size_full()
+                },
+            }
+        });
+
+        window.draw();
+
+        window.update(|_view, window, _cx| {
+            let original = &window.rendered_frame.scene;
+            let mut replayed = Scene::default();
+            replayed.replay(0..original.len(), original);
+            replayed.finish();
+
+            let mut expected = vec![vec![0, 1, 3], vec![2], vec![4], vec![5]];
+            expected.extend((6..70).map(|ordinal| vec![ordinal]));
+
+            for scene in [original, &replayed] {
+                let components: Vec<Vec<_>> = scene
+                    .merge_components
+                    .iter()
+                    .map(|component| {
+                        scene.merge_records[component.records.clone()]
+                            .iter()
+                            .map(|record| {
+                                assert_eq!(
+                                    scene.merge_candidate_overlap(record),
+                                    Some(CandidateOverlap::Closed)
+                                );
+
+                                record.ordinal
+                            })
+                            .collect()
+                    })
+                    .collect();
+
+                assert_eq!(components, expected);
+            }
+        });
+    }
+
+    #[test]
+    fn merge_builders_preserve_independent_options_and_explicit_disabling() {
+        let variants = [
+            (
+                StyleRefinement::default()
+                    .merge_liquid()
+                    .merge_blend_radius(px(12.)),
+                MergeMode::Liquid,
+            ),
+            (
+                StyleRefinement::default()
+                    .merge_blend_radius(px(12.))
+                    .merge_liquid(),
+                MergeMode::Liquid,
+            ),
+            (
+                StyleRefinement::default()
+                    .merge_liquid()
+                    .merge_union()
+                    .merge_blend_radius(px(12.)),
+                MergeMode::Union,
+            ),
+            (
+                StyleRefinement::default()
+                    .merge_union()
+                    .merge_blend_radius(px(12.))
+                    .merge_liquid(),
+                MergeMode::Liquid,
+            ),
+        ];
+
+        let mut style = Style::default();
+        assert_eq!(style.merge, MergeMode::None);
+        assert_eq!(style.merge_blend_radius, px(8.));
+
+        for (refinement, expected) in variants {
+            style.refine(&refinement);
+            assert_eq!(style.merge, expected);
+            assert_eq!(style.merge_blend_radius, px(12.));
+        }
+
+        let disabled = StyleRefinement {
+            merge: Some(MergeMode::None),
+            ..StyleRefinement::default()
+        };
+
+        style.refine(&disabled);
+        assert_eq!(style.merge, MergeMode::None);
+        assert_eq!(style.merge_blend_radius, px(12.));
+
+        let selection = StyleRefinement::default().merge_blend_radius(px(0.));
+        let mut unenabled = Style::default();
+        unenabled.refine(&selection);
+        assert_eq!(unenabled.merge, MergeMode::None);
+    }
+
+    #[test]
+    fn merge_options_survive_serialization() {
+        for mode in [MergeMode::None, MergeMode::Liquid, MergeMode::Union] {
+            let authored = StyleRefinement {
+                merge: Some(mode),
+                ..StyleRefinement::default().merge_blend_radius(px(-4.))
+            };
+
+            let serialized = serde_json::to_value(&authored).unwrap();
+            assert_eq!(serialized["merge"], serde_json::to_value(mode).unwrap());
+            assert!(serialized.get("liquid_enabled").is_none());
+            assert!(serialized.get("liquid_blend_radius").is_none());
+            assert_eq!(serialized["merge_blend_radius"], -4.);
+            let restored: StyleRefinement = serde_json::from_value(serialized).unwrap();
+            assert_eq!(restored, authored);
+        }
+    }
+
+    #[test]
+    fn liquid_style_registers_scaled_sources() {
+        let mut app = TestApp::new();
+
+        let mut window = app.open_window(|window, _cx| {
+            window.set_scale_factor(1.5);
+
+            MergePaintView {
+                element: || {
+                    div()
+                        .merge_liquid()
+                        .merge_blend_radius(px(6.))
+                        .size(px(40.))
+                        .bg(blue())
+                },
+            }
+        });
+
+        window.draw();
+
+        window.update(|_view, window, _cx| {
+            let scene = &window.rendered_frame.scene;
+            assert_eq!(scene.merge_components.len(), 1);
+            assert_eq!(scene.merge_components[0].behavior, LIQUID_MERGE_BEHAVIOR);
+            assert_eq!(scene.merge_records.len(), 1);
+            assert_eq!(scene.merge_draws.len(), 2);
+
+            let record = &scene.merge_records[0];
+            let parameters = LiquidMergeParameters::from_record(record).unwrap();
+            assert_eq!(parameters.blend_radius, ScaledPixels(9.));
+            assert_eq!(parameters.reach, ScaledPixels(36.));
+        });
+    }
 
     fn ring_gradient() -> Background {
         linear_gradient(

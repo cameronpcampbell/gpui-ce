@@ -49,6 +49,8 @@ fn instance_binding_entries(source: InstanceBindingSource<'_>) -> Vec<wgpu::Bind
 }
 
 pub(super) struct WgpuPipelines {
+    pub(super) merge_fill: WgpuRenderPipeline,
+    pub(super) merge_border: WgpuRenderPipeline,
     pub(super) quads: WgpuRenderPipeline,
     pub(super) smoothed_quads: WgpuRenderPipeline,
     pub(super) shadows: WgpuRenderPipeline,
@@ -424,6 +426,8 @@ impl WgpuPipelines {
             };
 
         Self {
+            merge_fill: create(shader::MERGE_FILL, &scene_target, 1, &shader_module),
+            merge_border: create(shader::MERGE_BORDER, &scene_target, 1, &shader_module),
             quads: create(shader::QUADS, &scene_target, 1, &shader_module),
             smoothed_quads: create(shader::SMOOTHED_QUADS, &scene_target, 1, &shader_module),
             shadows: create(shader::SHADOWS, &scene_target, 1, &shader_module),

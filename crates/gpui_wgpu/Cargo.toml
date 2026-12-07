@@ -14,7 +14,7 @@ path = "src/gpui_wgpu.rs"
 
 [features]
 default = []
-test-support = ["gpui/test-support", "dep:image"]
+test-support = ["gpui/test-support", "gpui_render/test-support", "dep:image"]
 custom-gpu = ["gpui/custom-gpu"]
 wgpu-surfaces = ["gpui/wgpu-surfaces"]
 
@@ -86,6 +86,21 @@ name = "custom_gpu"
 required-features = ["custom-gpu"]
 
 [[bench]]
+name = "merge"
+harness = false
+required-features = ["test-support"]
+
+[[bench]]
 name = "renderer"
+harness = false
+required-features = ["test-support"]
+
+[[bench]]
+name = "merge_liquid"
+harness = false
+required-features = ["test-support"]
+
+[[bench]]
+name = "merge_union"
 harness = false
 required-features = ["test-support"]

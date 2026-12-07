@@ -8,10 +8,14 @@
 pub mod common;
 pub mod interface;
 
-mod corner_smoothing;
+pub(crate) mod corner_smoothing;
 mod emoji;
 mod filters;
 mod linkage;
+pub mod merge;
+mod merge_common;
+mod merge_liquid;
+mod merge_union;
 mod paths;
 mod quads;
 mod shadows;
